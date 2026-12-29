@@ -17,6 +17,7 @@ edition = "2021"
 rust-version = "1.95"
 license = "MIT"
 repository = "https://github.com/jaxver/symbolgraph-mcp"
+homepage = "https://github.com/jaxver/agentic-dev-stack"
 
 [workspace.dependencies]
 bincode = "1.3"

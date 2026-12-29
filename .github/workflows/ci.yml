@@ -5,12 +5,17 @@ on:
     branches: [main]
   pull_request:
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   rust:
     name: Rust (fmt, clippy, test)
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: 1.95.0
@@ -23,12 +28,21 @@ jobs:
   dotnet:
     name: C# semantic worker (.NET 10)
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       # CSharpSemantic.Worker.csproj references Roslyn directly from the active .NET SDK
       # ($(MSBuildToolsPath)/Roslyn/bincore) rather than restoring NuGet packages.
-      - uses: actions/setup-dotnet@v4
+      - uses: actions/setup-dotnet@v6
         with:
           dotnet-version: "10.0.x"
       - run: dotnet build workers/csharp-semantic/CSharpSemantic.Worker/CSharpSemantic.Worker.csproj -c Release
       - run: dotnet run --project workers/csharp-semantic/CSharpSemantic.Worker.IntegrationTests/CSharpSemantic.Worker.IntegrationTests.csproj -c Release
+
+  reuse:
+    name: REUSE compliance
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - run: pipx run reuse lint

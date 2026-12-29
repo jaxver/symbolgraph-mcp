@@ -1,5 +1,9 @@
 # symbolgraph-mcp
 
+[![CI](https://github.com/jaxver/symbolgraph-mcp/actions/workflows/ci.yml/badge.svg)](https://github.com/jaxver/symbolgraph-mcp/actions/workflows/ci.yml)
+
+Part of [agentic-dev-stack](https://github.com/jaxver/agentic-dev-stack).
+
 Local-first code retrieval for coding agents. It indexes a repository into a symbol graph and answers six task-shaped questions over [MCP](https://modelcontextprotocol.io) (stdio) or a CLI. It is built for large mixed C#, Python and Rust repositories, with compiler-resolved C# relationships from a Roslyn worker.
 
 It is a derivative of [`tokensave-core`](https://github.com/tokensave-dev/tokensave-core) (MIT, extracted from [TokenSave](https://github.com/aovestdipaperino/tokensave)): the indexing, parsing and storage engine is vendored and called in process behind an independently owned interface. See [Relationship to tokensave-core](#relationship-to-tokensave-core).
@@ -155,6 +159,12 @@ Decisions are recorded in [`docs/adr/`](docs/adr), with the caveats in its READM
 | `vendor/tokensave/` | Vendored `tokensave-core` 0.1.9 engine |
 | `profiles/` | Example retrieval profile |
 | `tools/models/` | Pinned embedding-model fetch script |
+
+## Related
+
+- [agentic-dev-stack](https://github.com/jaxver/agentic-dev-stack) — umbrella manifest and architecture guide for the 9-repo stack
+- [pi-agent-ops](https://github.com/jaxver/pi-agent-ops) — lightweight extensions and skills for individual `pi` agent sessions
+- [agent-guardrails](https://github.com/jaxver/agent-guardrails) — anti-reward-hacking and shrink-only ratchet checks
 
 ## Licence
 
