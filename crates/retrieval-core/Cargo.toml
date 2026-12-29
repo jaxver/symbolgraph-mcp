@@ -1,0 +1,33 @@
+[package]
+name = "retrieval-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+bincode.workspace = true
+flate2.workspace = true
+fs2.workspace = true
+hex.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tempfile = "3"
+thiserror.workspace = true
+tokio.workspace = true
+tokensave.workspace = true
+ignore.workspace = true
+rayon.workspace = true
+libc = "0.2"
+half = "2"
+libsql = { version = "0.10.0", default-features = false, features = ["core"] }
+model2vec-rs = { version = "0.3", default-features = false, features = ["local-only", "fancy-regex"] }
+# Eval-only loopback embedding client (feature-gated, off by default; see semantic.rs).
+ureq = { version = "3", features = ["json"], optional = true }
+
+[features]
+eval-embedding-endpoint = ["dep:ureq"]
+
+[dev-dependencies]

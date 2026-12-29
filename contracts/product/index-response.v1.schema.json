@@ -1,0 +1,36 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://symbolgraph-mcp.local/schemas/product/index-response/v1",
+  "title": "Harness index publication response",
+  "type": "object",
+  "additionalProperties": false,
+  "oneOf": [
+    {
+      "required": [
+        "schema_version", "index", "published", "indexed_file_count",
+        "node_count", "edge_count", "unresolved_reference_count",
+        "extractor_versions", "warnings", "timing"
+      ]
+    },
+    { "required": ["schema_version", "error"] }
+  ],
+  "properties": {
+    "schema_version": { "const": 1 },
+    "index": { "$ref": "./query-response.v1.schema.json#/$defs/index_identity" },
+    "published": { "type": "boolean" },
+    "indexed_file_count": { "type": "integer", "minimum": 0 },
+    "node_count": { "type": "integer", "minimum": 0 },
+    "edge_count": { "type": "integer", "minimum": 0 },
+    "unresolved_reference_count": { "type": "integer", "minimum": 0 },
+    "extractor_versions": {
+      "type": "array",
+      "items": { "type": "string", "minLength": 1 }
+    },
+    "warnings": {
+      "type": "array",
+      "items": { "type": "string" }
+    },
+    "timing": { "$ref": "./query-response.v1.schema.json#/$defs/timing" },
+    "error": { "$ref": "./query-response.v1.schema.json#/$defs/error" }
+  }
+}

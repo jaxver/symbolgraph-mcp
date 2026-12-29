@@ -1,0 +1,25 @@
+[package]
+name = "retrieval-cli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+default-run = "symbolgraph"
+
+[[bin]]
+name = "symbolgraph"
+path = "src/main.rs"
+
+[dependencies]
+clap.workspace = true
+retrieval-core = { path = "../retrieval-core" }
+retrieval-protocol = { path = "../retrieval-protocol" }
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+
+[features]
+# Evaluation-only: loopback embedding endpoint client (spec 004 US3). Off by default.
+eval-embedding-endpoint = ["retrieval-core/eval-embedding-endpoint"]

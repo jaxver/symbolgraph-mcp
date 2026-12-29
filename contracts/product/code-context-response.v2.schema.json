@@ -1,0 +1,166 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://symbolgraph-mcp.local/schemas/product/code-context-response/v2",
+  "title": "Harness code_context response v2",
+  "description": "Versioned bounded task-context response. Version 2 adds structured relationship evidence while retaining the common version-1 error envelope.",
+  "type": "object",
+  "additionalProperties": false,
+  "oneOf": [
+    {
+      "required": [
+        "schema_version",
+        "query_id",
+        "index",
+        "plan",
+        "evidence",
+        "result_count",
+        "omitted_count",
+        "truncated",
+        "truncation_reason",
+        "timing",
+        "warnings",
+        "unsupported_semantics"
+      ],
+      "properties": {
+        "schema_version": {"const": 2}
+      }
+    },
+    {
+      "required": ["schema_version", "error"],
+      "properties": {
+        "schema_version": {"const": 1}
+      }
+    }
+  ],
+  "properties": {
+    "schema_version": {"enum": [1, 2]},
+    "query_id": {
+      "$ref": "./query-response.v1.schema.json#/$defs/id"
+    },
+    "index": {
+      "$ref": "./query-response.v1.schema.json#/$defs/index_identity"
+    },
+    "plan": {
+      "type": "array",
+      "minItems": 0,
+      "maxItems": 32,
+      "items": {"$ref": "#/$defs/plan_step"}
+    },
+    "evidence": {
+      "type": "array",
+      "minItems": 0,
+      "maxItems": 128,
+      "items": {"$ref": "#/$defs/context_evidence"}
+    },
+    "result_count": {"type": "integer", "minimum": 0},
+    "omitted_count": {"type": "integer", "minimum": 0},
+    "truncated": {"type": "boolean"},
+    "truncation_reason": {
+      "type": ["string", "null"],
+      "enum": [
+        null,
+        "result_limit",
+        "response_bytes",
+        "context_budget",
+        "timeout",
+        "cancellation"
+      ]
+    },
+    "timing": {
+      "$ref": "./query-response.v1.schema.json#/$defs/timing"
+    },
+    "warnings": {
+      "type": "array",
+      "items": {"type": "string"}
+    },
+    "unsupported_semantics": {
+      "type": "array",
+      "items": {"type": "string"}
+    },
+    "error": {
+      "$ref": "./query-response.v1.schema.json#/$defs/error"
+    }
+  },
+  "$defs": {
+    "plan_step": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["operation", "reason"],
+      "properties": {
+        "stage": {"type": "string", "minLength": 1},
+        "operation": {"type": "string", "minLength": 1},
+        "reason": {"type": "string", "minLength": 1},
+        "candidate_count": {"type": "integer", "minimum": 0},
+        "selected_count": {"type": "integer", "minimum": 0},
+        "omitted_count": {"type": "integer", "minimum": 0}
+      }
+    },
+    "context_evidence": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["symbol", "reason", "snippet", "provenance", "relationship"],
+      "properties": {
+        "symbol": {
+          "$ref": "./code-find-response.v1.schema.json#/$defs/code_find_result"
+        },
+        "reason": {"type": "string", "minLength": 1},
+        "snippet": {"$ref": "#/$defs/context_snippet"},
+        "provenance": {"$ref": "#/$defs/context_provenance"},
+        "relationship": {
+          "oneOf": [
+            {"type": "null"},
+            {"$ref": "#/$defs/context_relationship"}
+          ]
+        }
+      }
+    },
+    "context_relationship": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["relationship_kind", "target", "resolution_kind", "confidence", "provenance"],
+      "properties": {
+        "relationship_kind": {
+          "enum": [
+            "direct_call",
+            "direct_test_call",
+            "transitive_test_call",
+            "impact_affected"
+          ]
+        },
+        "target": {
+          "$ref": "./code-relationships-response.v1.schema.json#/$defs/symbol"
+        },
+        "resolution_kind": {"type": "string", "minLength": 1},
+        "confidence": {"type": "string", "minLength": 1},
+        "provenance": {"$ref": "#/$defs/context_provenance"}
+      }
+    },
+    "context_snippet": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["start_line", "end_line", "text", "truncated"],
+      "properties": {
+        "start_line": {"type": "integer", "minimum": 1},
+        "end_line": {"type": "integer", "minimum": 1},
+        "text": {"type": "string", "maxLength": 8192},
+        "truncated": {"type": "boolean"}
+      }
+    },
+    "context_provenance": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["path", "span", "extractor"],
+      "properties": {
+        "path": {
+          "type": "string",
+          "minLength": 1,
+          "pattern": "^(?![A-Za-z]:)(?![\\\\/])(?!(?:\\.\\.[\\\\/]|\\.\\.$))"
+        },
+        "span": {
+          "$ref": "./code-find-response.v1.schema.json#/$defs/source_span"
+        },
+        "extractor": {"type": "string", "minLength": 1}
+      }
+    }
+  }
+}

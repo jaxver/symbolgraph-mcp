@@ -1,0 +1,30 @@
+version = 1
+
+[[annotations]]
+path = "**"
+SPDX-FileCopyrightText = "2026 jaxver"
+SPDX-License-Identifier = "MIT"
+
+[[annotations]]
+path = "vendor/tokensave/**"
+precedence = "override"
+SPDX-FileCopyrightText = "2025 Enzo Lombardi"
+SPDX-License-Identifier = "MIT"
+
+[[annotations]]
+path = "vendor/tokensave/vendor/libsql/**"
+precedence = "override"
+SPDX-FileCopyrightText = "2023 the sqld authors"
+SPDX-License-Identifier = "MIT"
+
+[[annotations]]
+path = "vendor/tokensave/vendor/tree-sitter-actionscript/**"
+precedence = "override"
+SPDX-FileCopyrightText = "2021-2026 Jen-Chieh Shen"
+SPDX-License-Identifier = "MIT"
+
+[[annotations]]
+path = "vendor/tokensave/vendor/tree-sitter-gdscript/**"
+precedence = "override"
+SPDX-FileCopyrightText = "2016 Max Brunsfeld"
+SPDX-License-Identifier = "MIT"

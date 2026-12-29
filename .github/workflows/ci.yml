@@ -1,0 +1,34 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  rust:
+    name: Rust (fmt, clippy, test)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.95.0
+          components: clippy, rustfmt
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo fmt --all -- --check
+      - run: cargo clippy --workspace --all-targets --all-features -- -D warnings
+      - run: cargo test --workspace --all-features
+
+  dotnet:
+    name: C# semantic worker (.NET 10)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      # CSharpSemantic.Worker.csproj references Roslyn directly from the active .NET SDK
+      # ($(MSBuildToolsPath)/Roslyn/bincore) rather than restoring NuGet packages.
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "10.0.x"
+      - run: dotnet build workers/csharp-semantic/CSharpSemantic.Worker/CSharpSemantic.Worker.csproj -c Release
+      - run: dotnet run --project workers/csharp-semantic/CSharpSemantic.Worker.IntegrationTests/CSharpSemantic.Worker.IntegrationTests.csproj -c Release

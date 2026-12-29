@@ -1,0 +1,35 @@
+{
+  "schema_version": 1,
+  "tools": [
+    {
+      "name": "repo_status",
+      "input_schema": { "$ref": "repo-status-request.v1.schema.json" },
+      "output_schema": { "$ref": "repo-status-response.v1.schema.json" }
+    },
+    {
+      "name": "code_find",
+      "input_schema": { "$ref": "code-find-request.v1.schema.json" },
+      "output_schema": { "$ref": "code-find-response.v1.schema.json" }
+    },
+    {
+      "name": "code_context",
+      "input_schema": { "$ref": "code-context-request.v1.schema.json" },
+      "output_schema": { "$ref": "code-context-response.v2.schema.json" }
+    },
+    {
+      "name": "code_relationships",
+      "input_schema": { "$ref": "code-relationships-request.v1.schema.json" },
+      "output_schema": { "$ref": "code-relationships-response.v1.schema.json" }
+    },
+    {
+      "name": "code_impact",
+      "input_schema": { "$ref": "code-impact-request.v1.schema.json" },
+      "output_schema": { "$ref": "code-impact-response.v1.schema.json" }
+    },
+    {
+      "name": "code_tests",
+      "input_schema": { "$ref": "code-tests-request.v1.schema.json" },
+      "output_schema": { "$ref": "code-tests-response.v1.schema.json" }
+    }
+  ]
+}

@@ -1,0 +1,27 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://symbolgraph-mcp.local/schemas/repo-status-request.v1.schema.json",
+  "title": "Repository status request v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [],
+  "properties": {
+    "schema_version": {
+      "description": "Request schema version; defaults to 1.",
+      "type": ["integer", "string"],
+      "enum": [1, "1"]
+    },
+    "repository": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Optional repository path when the server has no default repository."
+    },
+    "timeout_ms": {
+      "description": "Per-call deadline in milliseconds (1-120000). Optional; defaults to 30000.",
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 120000,
+      "default": 30000
+    }
+  }
+}

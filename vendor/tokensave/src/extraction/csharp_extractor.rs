@@ -1,0 +1,3322 @@
+/// Tree-sitter based C# source code extractor.
+///
+/// Parses C# source files and emits nodes and edges for the code graph.
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::time::Instant;
+
+use tree_sitter::{Node as TsNode, Parser, Tree};
+
+use crate::extraction::complexity::{count_complexity, CSHARP_COMPLEXITY};
+use crate::extraction::ts_state::{strip_type_arguments, ExtractionState};
+use crate::types::{
+    generate_node_id, Edge, EdgeKind, ExtractionResult, Node, NodeKind, UnresolvedRef, Visibility,
+};
+
+/// Extracts code graph nodes and edges from C# source files using tree-sitter.
+pub struct CSharpExtractor;
+
+impl CSharpExtractor {
+    /// Extract code graph nodes and edges from a C# source file.
+    ///
+    /// `file_path` is used for qualified names and node IDs (not for I/O).
+    /// `source` is the C# source code to parse.
+    pub fn extract_csharp(file_path: &str, source: &str) -> ExtractionResult {
+        let start = Instant::now();
+        let (parse_input, file_directives) = Self::preprocess_file_based_directives(source);
+        let mut state = ExtractionState::new(file_path, source);
+
+        let tree = match Self::parse_source(&parse_input) {
+            Ok(tree) => tree,
+            Err(msg) => {
+                state.errors.push(msg);
+                return state.build_result(start);
+            }
+        };
+
+        // Create the File root node.
+        let file_node = Node {
+            id: generate_node_id(file_path, &NodeKind::File, file_path, 0),
+            kind: NodeKind::File,
+            name: file_path.to_string(),
+            qualified_name: file_path.to_string(),
+            file_path: file_path.to_string(),
+            start_line: 0,
+            attrs_start_line: 0,
+            end_line: source.lines().count().saturating_sub(1) as u32,
+            start_column: 0,
+            end_column: 0,
+            signature: None,
+            docstring: None,
+            visibility: Visibility::Pub,
+            is_async: false,
+            branches: 0,
+            loops: 0,
+            returns: 0,
+            max_nesting: 0,
+            unsafe_blocks: 0,
+            unchecked_calls: 0,
+            assertions: 0,
+            cognitive_complexity: 0,
+            distinct_operators: 0,
+            distinct_operands: 0,
+            total_operators: 0,
+            total_operands: 0,
+            updated_at: state.timestamp,
+            parent_id: None,
+        };
+        let file_node_id = file_node.id.clone();
+        state.nodes.push(file_node);
+        state.node_stack.push((file_path.to_string(), file_node_id));
+
+        // Record .NET 10/11 file-based app directives (`#:include`, `#:project`, `#:package`).
+        Self::emit_file_based_directives(&mut state, &file_directives);
+
+        // Walk the AST. A file-scoped namespace stays on the stack until the
+        // end of the walk; drop it with the file entry.
+        let root = tree.root_node();
+        let file_depth = state.node_stack.len();
+        Self::visit_children(&mut state, root, None);
+        Self::extract_top_level_program(&mut state, root);
+
+        state.node_stack.truncate(file_depth);
+        state.node_stack.pop();
+
+        state.build_result(start)
+    }
+
+    /// Blank `.NET 10/11` file-based app directives (`#:property`, `#:package`,
+    /// `#:project`, `#:include`, `#:sdk`) to same-byte-length ASCII spaces so
+    /// `tree-sitter-c-sharp` parses following `using` directives and statements
+    /// cleanly while preserving all byte and line offsets.
+    fn preprocess_file_based_directives(
+        source: &str,
+    ) -> (std::borrow::Cow<'_, str>, Vec<(u32, String, String)>) {
+        if !source.contains("#:") {
+            return (std::borrow::Cow::Borrowed(source), Vec::new());
+        }
+
+        const DIRECTIVE_KINDS: &[&str] = &["property", "package", "project", "include", "sdk"];
+        let mut directives: Vec<(u32, String, String)> = Vec::new();
+        let mut has_any = false;
+
+        for (line_idx, line) in source.split_inclusive('\n').enumerate() {
+            let trimmed = line.trim_start();
+            if let Some(rest) = trimmed.strip_prefix("#:") {
+                let mut parts = rest.splitn(2, char::is_whitespace);
+                let kind = parts.next().unwrap_or("").trim();
+                let value = parts.next().unwrap_or("").trim();
+                if DIRECTIVE_KINDS.contains(&kind) {
+                    has_any = true;
+                    directives.push((line_idx as u32, kind.to_string(), value.to_string()));
+                }
+            }
+        }
+
+        if !has_any {
+            return (std::borrow::Cow::Borrowed(source), directives);
+        }
+
+        let mut cleaned = String::with_capacity(source.len());
+        for line in source.split_inclusive('\n') {
+            let trimmed = line.trim_start();
+            let is_directive = trimmed
+                .strip_prefix("#:")
+                .and_then(|rest| rest.split_whitespace().next())
+                .is_some_and(|kind| DIRECTIVE_KINDS.contains(&kind));
+            if is_directive {
+                let content_len = line.trim_end_matches(['\r', '\n']).len();
+                let newline_part = &line[content_len..];
+                for _ in 0..content_len {
+                    cleaned.push(' ');
+                }
+                cleaned.push_str(newline_part);
+            } else {
+                cleaned.push_str(line);
+            }
+        }
+
+        (std::borrow::Cow::Owned(cleaned), directives)
+    }
+
+    /// Emit `Use` nodes for `.NET 10/11` file-based app `#:include` / `#:project` / `#:package` directives.
+    fn emit_file_based_directives(
+        state: &mut ExtractionState,
+        directives: &[(u32, String, String)],
+    ) {
+        for (line, kind, value) in directives {
+            if !matches!(kind.as_str(), "include" | "project" | "package") || value.is_empty() {
+                continue;
+            }
+            let name = format!("#:{kind} {value}");
+            let qualified_name = format!("{}::{}", state.qualified_prefix(), name);
+            let id = state.issue_node_id(&NodeKind::Use, &name, *line);
+            state.nodes.push(Node {
+                id: id.clone(),
+                kind: NodeKind::Use,
+                name,
+                qualified_name,
+                file_path: state.file_path.clone(),
+                start_line: *line,
+                attrs_start_line: *line,
+                end_line: *line,
+                start_column: 0,
+                end_column: 0,
+                signature: Some(format!("#:{kind} {value}")),
+                docstring: None,
+                visibility: Visibility::Private,
+                is_async: false,
+                branches: 0,
+                loops: 0,
+                returns: 0,
+                max_nesting: 0,
+                unsafe_blocks: 0,
+                unchecked_calls: 0,
+                assertions: 0,
+                cognitive_complexity: 0,
+                distinct_operators: 0,
+                distinct_operands: 0,
+                total_operators: 0,
+                total_operands: 0,
+                updated_at: state.timestamp,
+                parent_id: None,
+            });
+            if let Some(parent_id) = state.parent_node_id() {
+                state.edges.push(Edge {
+                    source: parent_id.to_string(),
+                    target: id,
+                    kind: EdgeKind::Contains,
+                    line: Some(*line),
+                    resolved_by: None,
+                });
+            }
+        }
+    }
+
+    /// Synthesize a `<Program>` entry `Function` node for C# files containing
+    /// top-level `global_statement`s (such as `Program.cs` and `.NET 10/11`
+    /// file-based apps), and extract top-level `local_function_statement`s.
+    fn extract_top_level_program(state: &mut ExtractionState, root: TsNode<'_>) {
+        let mut globals: Vec<TsNode<'_>> = Vec::new();
+        let mut cursor = root.walk();
+        if cursor.goto_first_child() {
+            loop {
+                let child = cursor.node();
+                if child.kind() == "global_statement" {
+                    globals.push(child);
+                }
+                if !cursor.goto_next_sibling() {
+                    break;
+                }
+            }
+        }
+        if globals.is_empty() {
+            return;
+        }
+
+        let start_line = globals[0].start_position().row as u32;
+        let end_line = globals
+            .last()
+            .map_or(start_line, |n| n.end_position().row as u32);
+        let program_name = "<Program>".to_string();
+        let qualified_name = format!("{}::{}", state.qualified_prefix(), program_name);
+        let program_id = state.issue_node_id(&NodeKind::Function, &program_name, start_line);
+
+        state.nodes.push(Node {
+            id: program_id.clone(),
+            kind: NodeKind::Function,
+            name: program_name.clone(),
+            qualified_name,
+            file_path: state.file_path.clone(),
+            start_line,
+            attrs_start_line: start_line,
+            end_line,
+            start_column: 0,
+            end_column: 0,
+            signature: Some("top-level <Program>".to_string()),
+            docstring: None,
+            visibility: Visibility::Pub,
+            is_async: false,
+            branches: 0,
+            loops: 0,
+            returns: 0,
+            max_nesting: 0,
+            unsafe_blocks: 0,
+            unchecked_calls: 0,
+            assertions: 0,
+            cognitive_complexity: 0,
+            distinct_operators: 0,
+            distinct_operands: 0,
+            total_operators: 0,
+            total_operands: 0,
+            updated_at: state.timestamp,
+            parent_id: None,
+        });
+        if let Some(parent_id) = state.parent_node_id() {
+            state.edges.push(Edge {
+                source: parent_id.to_string(),
+                target: program_id.clone(),
+                kind: EdgeKind::Contains,
+                line: Some(start_line),
+                resolved_by: None,
+            });
+        }
+
+        state.node_stack.push((program_name, program_id.clone()));
+        for stmt in globals {
+            Self::extract_call_sites(state, stmt, &program_id);
+        }
+        state.node_stack.pop();
+    }
+
+    /// Extract a C# `local_function_statement` as a `Function` node.
+    fn visit_local_function<'tree>(
+        state: &mut ExtractionState,
+        node: TsNode<'tree>,
+        owner_scope: Option<&OwnerScope<'tree>>,
+    ) {
+        let Some(name) = Self::extract_name(state, node) else {
+            return;
+        };
+        let is_async = Self::has_modifier(node, state, "async");
+        let signature = Some(Self::extract_declaration_signature(state, node));
+        let start_line = node.start_position().row as u32;
+        let end_line = node.end_position().row as u32;
+        let start_column = node.start_position().column as u32;
+        let end_column = node.end_position().column as u32;
+        let qualified_name = format!("{}::{}", state.qualified_prefix(), name);
+        let id = state.issue_node_id(&NodeKind::Function, &name, start_line);
+        let metrics = count_complexity(node, &CSHARP_COMPLEXITY, &state.source);
+
+        state.nodes.push(Node {
+            id: id.clone(),
+            kind: NodeKind::Function,
+            name: name.clone(),
+            qualified_name,
+            file_path: state.file_path.clone(),
+            start_line,
+            attrs_start_line: start_line,
+            end_line,
+            start_column,
+            end_column,
+            signature,
+            docstring: None,
+            visibility: Visibility::Private,
+            is_async,
+            branches: metrics.branches,
+            loops: metrics.loops,
+            returns: metrics.returns,
+            max_nesting: metrics.max_nesting,
+            unsafe_blocks: metrics.unsafe_blocks,
+            unchecked_calls: metrics.unchecked_calls,
+            assertions: metrics.assertions,
+            cognitive_complexity: metrics.cognitive_complexity,
+            distinct_operators: metrics.distinct_operators,
+            distinct_operands: metrics.distinct_operands,
+            total_operators: metrics.total_operators,
+            total_operands: metrics.total_operands,
+            updated_at: state.timestamp,
+            parent_id: None,
+        });
+        if let Some(parent_id) = state.parent_node_id() {
+            state.edges.push(Edge {
+                source: parent_id.to_string(),
+                target: id.clone(),
+                kind: EdgeKind::Contains,
+                line: Some(start_line),
+                resolved_by: None,
+            });
+        }
+        Self::extract_attributes_from_declaration(state, node, &id);
+        Self::extract_parameter_attributes(state, node, &id);
+        if let Some(body) = node.child_by_field_name("body") {
+            state.node_stack.push((name, id.clone()));
+            Self::extract_callable_body(state, node, body, &id, owner_scope);
+            state.node_stack.pop();
+        }
+    }
+
+    /// Parse source code into a tree-sitter AST.
+    fn parse_source(source: &str) -> Result<Tree, String> {
+        thread_local! {
+            static PARSER: RefCell<Option<Parser>> = const { RefCell::new(None) };
+        }
+
+        PARSER.with(|cell| {
+            let mut slot = cell.borrow_mut();
+            let parser = match slot.take() {
+                Some(parser) => parser,
+                None => {
+                    let mut parser = Parser::new();
+                    let language = crate::extraction::ts_provider::language("c_sharp");
+                    parser
+                        .set_language(&language)
+                        .map_err(|e| format!("failed to load C# grammar: {e}"))?;
+                    parser
+                }
+            };
+            slot.insert(parser)
+                .parse(source, None)
+                .ok_or_else(|| "tree-sitter parse returned None".to_string())
+        })
+    }
+
+    /// Visit all children of a node.
+    fn visit_children<'tree>(
+        state: &mut ExtractionState,
+        node: TsNode<'tree>,
+        mut owner_scope: Option<&mut OwnerScope<'tree>>,
+    ) {
+        let mut cursor = node.walk();
+        if cursor.goto_first_child() {
+            loop {
+                let child = cursor.node();
+                Self::visit_node(state, child, owner_scope.as_deref_mut());
+                if !cursor.goto_next_sibling() {
+                    break;
+                }
+            }
+        }
+    }
+
+    /// Visit a single AST node, dispatching on its type.
+    fn visit_node<'tree>(
+        state: &mut ExtractionState,
+        node: TsNode<'tree>,
+        owner_scope: Option<&mut OwnerScope<'tree>>,
+    ) {
+        match node.kind() {
+            "namespace_declaration" | "file_scoped_namespace_declaration" => {
+                Self::visit_namespace(state, node, owner_scope);
+            }
+            "using_directive" => Self::visit_using(state, node),
+            "class_declaration" => Self::visit_class(state, node),
+            "struct_declaration" => Self::visit_struct(state, node),
+            "interface_declaration" => Self::visit_interface(state, node),
+            "enum_declaration" => Self::visit_enum(state, node),
+            "method_declaration" => Self::visit_method(state, node, owner_scope),
+            "constructor_declaration" => Self::visit_constructor(state, node, owner_scope),
+            "property_declaration" => Self::visit_property(state, node, owner_scope),
+            "indexer_declaration" => Self::visit_indexer(state, node, owner_scope),
+            "field_declaration" => Self::visit_field(state, node),
+            "record_declaration" | "record_struct_declaration" => Self::visit_record(state, node),
+            "delegate_declaration" => Self::visit_delegate(state, node),
+            "event_declaration" | "event_field_declaration" => {
+                Self::visit_event(state, node, owner_scope);
+            }
+            "attribute_list" => Self::visit_attribute_list(state, node),
+            _ => {
+                // Recurse into children for any unhandled node types.
+                Self::visit_children(state, node, owner_scope);
+            }
+        }
+    }
+
+    /// Extract a namespace declaration.
+    fn visit_namespace<'tree>(
+        state: &mut ExtractionState,
+        node: TsNode<'tree>,
+        owner_scope: Option<&mut OwnerScope<'tree>>,
+    ) {
+        let name = Self::extract_name(state, node).unwrap_or_else(|| {
+            // For file-scoped namespaces or qualified names
+            Self::extract_qualified_name_child(state, node)
+                .unwrap_or_else(|| "<anonymous>".to_string())
+        });
+        let start_line = node.start_position().row as u32;
+        let end_line = node.end_position().row as u32;
+        let start_column = node.start_position().column as u32;
+        let end_column = node.end_position().column as u32;
+        let qualified_name = format!("{}::{}", state.qualified_prefix(), name);
+        let id = state.issue_node_id(&NodeKind::Namespace, &name, start_line);
+
+        let graph_node = Node {
+            id: id.clone(),
+            kind: NodeKind::Namespace,
+            name: name.clone(),
+            qualified_name,
+            file_path: state.file_path.clone(),
+            start_line,
+            attrs_start_line: start_line,
+            end_line,
+            start_column,
+            end_column,
+            signature: Some(format!("namespace {name}")),
+            docstring: None,
+            visibility: Visibility::Pub,
+            is_async: false,
+            branches: 0,
+            loops: 0,
+            returns: 0,
+            max_nesting: 0,
+            unsafe_blocks: 0,
+            unchecked_calls: 0,
+            assertions: 0,
+            cognitive_complexity: 0,
+            distinct_operators: 0,
+            distinct_operands: 0,
+            total_operators: 0,
+            total_operands: 0,
+            updated_at: state.timestamp,
+            parent_id: None,
+        };
+        state.nodes.push(graph_node);
+
+        // Contains edge from parent.
+        if let Some(parent_id) = state.parent_node_id() {
+            state.edges.push(Edge {
+                source: parent_id.to_string(),
+                target: id.clone(),
+                kind: EdgeKind::Contains,
+                line: Some(start_line),
+                resolved_by: None,
+            });
+        }
+
+        // Visit namespace body.
+        state.node_stack.push((name, id));
+        // For braced namespaces, visit the body (declaration_list)
+        if let Some(body) = node.child_by_field_name("body") {
+            Self::visit_children(state, body, owner_scope);
+        } else {
+            // For file-scoped namespace, visit remaining children
+            Self::visit_children(state, node, owner_scope);
+            if node.kind() == "file_scoped_namespace_declaration" {
+                // `namespace Shop;` scopes the declarations that follow it,
+                // which the grammar parses as its siblings: keep it on the
+                // stack until the end of the file (#1310), so their
+                // qualified names and `Contains` edges match a braced
+                // `namespace Shop { ... }`.
+                return;
+            }
+        }
+        state.node_stack.pop();
+    }
+
+    /// Extract a using directive as a Use node.
+    fn visit_using(state: &mut ExtractionState, node: TsNode<'_>) {
+        let raw = Self::node_str(state, node);
+        let text = raw.trim();
+        // Strip "using " prefix and trailing ";"
+        let after_using = text.strip_prefix("using ").unwrap_or(raw).trim();
+        let path = after_using
+            .strip_prefix("static ")
+            .unwrap_or(after_using)
+            .trim_end_matches(';')
+            .trim()
+            .to_string();
+        let signature = Some(text.to_string());
+
+        let start_line = node.start_position().row as u32;
+        let end_line = node.end_position().row as u32;
+        let start_column = node.start_position().column as u32;
+        let end_column = node.end_position().column as u32;
+        let qualified_name = format!("{}::{}", state.qualified_prefix(), path);
+        let id = state.issue_node_id(&NodeKind::Use, &path, start_line);
+
+        let graph_node = Node {
+            id: id.clone(),
+            kind: NodeKind::Use,
+            name: path.clone(),
+            qualified_name,
+            file_path: state.file_path.clone(),
+            start_line,
+            attrs_start_line: start_line,
+            end_line,
+            start_column,
+            end_column,
+            signature,
+            docstring: None,
+            visibility: Visibility::Private,
+            is_async: false,
+            branches: 0,
+            loops: 0,
+            returns: 0,
+            max_nesting: 0,
+            unsafe_blocks: 0,
+            unchecked_calls: 0,
+            assertions: 0,
+            cognitive_complexity: 0,
+            distinct_operators: 0,
+            distinct_operands: 0,
+            total_operators: 0,
+            total_operands: 0,
+            updated_at: state.timestamp,
+            parent_id: None,
+        };
+        state.nodes.push(graph_node);
+
+        // Contains edge from parent.
+        if let Some(parent_id) = state.parent_node_id() {
+            state.edges.push(Edge {
+                source: parent_id.to_string(),
+                target: id.clone(),
+                kind: EdgeKind::Contains,
+                line: Some(start_line),
+                resolved_by: None,
+            });
+        }
+
+        // Unresolved Uses reference.
+        state.unresolved_refs.push(UnresolvedRef {
+            from_node_id: id,
+            reference_name: path,
+            reference_kind: EdgeKind::Uses,
+            line: start_line,
+            column: start_column,
+            file_path: state.file_path.clone(),
+        });
+    }
+
+    /// Extract a class declaration.
+    fn visit_class(state: &mut ExtractionState, node: TsNode<'_>) {
+        let name = Self::extract_name(state, node).unwrap_or_else(|| "<anonymous>".to_string());
+        let visibility = Self::extract_csharp_visibility(node, state);
+        let docstring = Self::extract_xml_docstring(state, node);
+        let signature = Some(Self::extract_declaration_signature(state, node));
+        let start_line = node.start_position().row as u32;
+        let end_line = node.end_position().row as u32;
+        let start_column = node.start_position().column as u32;
+        let end_column = node.end_position().column as u32;
+        let qualified_name = format!("{}::{}", state.qualified_prefix(), name);
+
+        let kind = if state.class_depth > 0 {
+            NodeKind::InnerClass
+        } else {
+            NodeKind::Class
+        };
+
+        let id = state.issue_node_id(&kind, &name, start_line);
+
+        let graph_node = Node {
+            id: id.clone(),
+            kind,
+            name: name.clone(),
+            qualified_name,
+            file_path: state.file_path.clone(),
+            start_line,
+            attrs_start_line: start_line,
+            end_line,
+            start_column,
+            end_column,
+            signature,
+            docstring,
+            visibility,
+            is_async: false,
+            branches: 0,
+            loops: 0,
+            returns: 0,
+            max_nesting: 0,
+            unsafe_blocks: 0,
+            unchecked_calls: 0,
+            assertions: 0,
+            cognitive_complexity: 0,
+            distinct_operators: 0,
+            distinct_operands: 0,
+            total_operators: 0,
+            total_operands: 0,
+            updated_at: state.timestamp,
+            parent_id: None,
+        };
+        state.nodes.push(graph_node);
+
+        // Contains edge from parent.
+        if let Some(parent_id) = state.parent_node_id() {
+            state.edges.push(Edge {
+                source: parent_id.to_string(),
+                target: id.clone(),
+                kind: EdgeKind::Contains,
+                line: Some(start_line),
+                resolved_by: None,
+            });
+        }
+
+        // Extract attributes on this class.
+        Self::extract_attributes_from_declaration(state, node, &id);
+
+        // Extract base list (extends/implements).
+        Self::extract_base_list(state, node, &id, true);
+
+        // Visit class body.
+        state.node_stack.push((name, id));
+        state.class_depth += 1;
+        if let Some(body) = node.child_by_field_name("body") {
+            let mut scope = OwnerScope::new(node);
+            Self::visit_children(state, body, Some(&mut scope));
+        }
+        state.class_depth -= 1;
+        state.node_stack.pop();
+    }
+
+    /// Extract a struct declaration.
+    fn visit_struct(state: &mut ExtractionState, node: TsNode<'_>) {
+        let name = Self::extract_name(state, node).unwrap_or_else(|| "<anonymous>".to_string());
+        let visibility = Self::extract_csharp_visibility(node, state);
+        let docstring = Self::extract_xml_docstring(state, node);
+        let signature = Some(Self::extract_declaration_signature(state, node));
+        let start_line = node.start_position().row as u32;
+        let end_line = node.end_position().row as u32;
+        let start_column = node.start_position().column as u32;
+        let end_column = node.end_position().column as u32;
+        let qualified_name = format!("{}::{}", state.qualified_prefix(), name);
+        let id = state.issue_node_id(&NodeKind::Struct, &name, start_line);
+
+        let graph_node = Node {
+            id: id.clone(),
+            kind: NodeKind::Struct,
+            name: name.clone(),
+            qualified_name,
+            file_path: state.file_path.clone(),
+            start_line,
+            attrs_start_line: start_line,
+            end_line,
+            start_column,
+            end_column,
+            signature,
+            docstring,
+            visibility,
+            is_async: false,
+            branches: 0,
+            loops: 0,
+            returns: 0,
+            max_nesting: 0,
+            unsafe_blocks: 0,
+            unchecked_calls: 0,
+            assertions: 0,
+            cognitive_complexity: 0,
+            distinct_operators: 0,
+            distinct_operands: 0,
+            total_operators: 0,
+            total_operands: 0,
+            updated_at: state.timestamp,
+            parent_id: None,
+        };
+        state.nodes.push(graph_node);
+
+        // Contains edge from parent.
+        if let Some(parent_id) = state.parent_node_id() {
+            state.edges.push(Edge {
+                source: parent_id.to_string(),
+                target: id.clone(),
+                kind: EdgeKind::Contains,
+                line: Some(start_line),
+                resolved_by: None,
+            });
+        }
+
+        // Extract attributes on this struct.
+        Self::extract_attributes_from_declaration(state, node, &id);
+
+        // Extract base list (struct can implement interfaces).
+        Self::extract_base_list(state, node, &id, false);
+
+        // Visit struct body.
+        state.node_stack.push((name, id));
+        state.class_depth += 1;
+        if let Some(body) = node.child_by_field_name("body") {
+            let mut scope = OwnerScope::new(node);
+            Self::visit_children(state, body, Some(&mut scope));
+        }
+        state.class_depth -= 1;
+        state.node_stack.pop();
+    }
+
+    /// Extract an interface declaration.
+    fn visit_interface(state: &mut ExtractionState, node: TsNode<'_>) {
+        let name = Self::extract_name(state, node).unwrap_or_else(|| "<anonymous>".to_string());
+        let visibility = Self::extract_csharp_visibility(node, state);
+        let docstring = Self::extract_xml_docstring(state, node);
+        let signature = Some(Self::extract_declaration_signature(state, node));
+        let start_line = node.start_position().row as u32;
+        let end_line = node.end_position().row as u32;
+        let start_column = node.start_position().column as u32;
+        let end_column = node.end_position().column as u32;
+        let qualified_name = format!("{}::{}", state.qualified_prefix(), name);
+        let id = state.issue_node_id(&NodeKind::Interface, &name, start_line);
+
+        let graph_node = Node {
+            id: id.clone(),
+            kind: NodeKind::Interface,
+            name: name.clone(),
+            qualified_name,
+            file_path: state.file_path.clone(),
+            start_line,
+            attrs_start_line: start_line,
+            end_line,
+            start_column,
+            end_column,
+            signature,
+            docstring,
+            visibility,
+            is_async: false,
+            branches: 0,
+            loops: 0,
+            returns: 0,
+            max_nesting: 0,
+            unsafe_blocks: 0,
+            unchecked_calls: 0,
+            assertions: 0,
+            cognitive_complexity: 0,
+            distinct_operators: 0,
+            distinct_operands: 0,
+            total_operators: 0,
+            total_operands: 0,
+            updated_at: state.timestamp,
+            parent_id: None,
+        };
+        state.nodes.push(graph_node);
+
+        // Contains edge from parent.
+        if let Some(parent_id) = state.parent_node_id() {
+            state.edges.push(Edge {
+                source: parent_id.to_string(),
+                target: id.clone(),
+                kind: EdgeKind::Contains,
+                line: Some(start_line),
+                resolved_by: None,
+            });
+        }
+
+        // Extract attributes on this property/indexer.
+        Self::extract_attributes_from_declaration(state, node, &id);
+
+        // Extract base list (interfaces can extend other interfaces).
+        Self::extract_base_list(state, node, &id, false);
+
+        // Visit interface body.
+        state.node_stack.push((name, id));
+        state.class_depth += 1;
+        if let Some(body) = node.child_by_field_name("body") {
+            let mut scope = OwnerScope::new(node);
+            Self::visit_children(state, body, Some(&mut scope));
+        }
+        state.class_depth -= 1;
+        state.node_stack.pop();
+    }
+
+    /// Extract an enum declaration with its members.
+    fn visit_enum(state: &mut ExtractionState, node: TsNode<'_>) {
+        let name = Self::extract_name(state, node).unwrap_or_else(|| "<anonymous>".to_string());
+        let visibility = Self::extract_csharp_visibility(node, state);
+        let docstring = Self::extract_xml_docstring(state, node);
+        let signature = Some(Self::extract_declaration_signature(state, node));
+        let start_line = node.start_position().row as u32;
+        let end_line = node.end_position().row as u32;
+        let start_column = node.start_position().column as u32;
+        let end_column = node.end_position().column as u32;
+        let qualified_name = format!("{}::{}", state.qualified_prefix(), name);
+        let id = state.issue_node_id(&NodeKind::Enum, &name, start_line);
+
+        let graph_node = Node {
+            id: id.clone(),
+            kind: NodeKind::Enum,
+            name: name.clone(),
+            qualified_name,
+            file_path: state.file_path.clone(),
+            start_line,
+            attrs_start_line: start_line,
+            end_line,
+            start_column,
+            end_column,
+            signature,
+            docstring,
+            visibility,
+            is_async: false,
+            branches: 0,
+            loops: 0,
+            returns: 0,
+            max_nesting: 0,
+            unsafe_blocks: 0,
+            unchecked_calls: 0,
+            assertions: 0,
+            cognitive_complexity: 0,
+            distinct_operators: 0,
+            distinct_operands: 0,
+            total_operators: 0,
+            total_operands: 0,
+            updated_at: state.timestamp,
+            parent_id: None,
+        };
+        state.nodes.push(graph_node);
+
+        // Contains edge from parent.
+        if let Some(parent_id) = state.parent_node_id() {
+            state.edges.push(Edge {
+                source: parent_id.to_string(),
+                target: id.clone(),
+                kind: EdgeKind::Contains,
+                line: Some(start_line),
+                resolved_by: None,
+            });
+        }
+
+        // Extract attributes on this property/indexer.
+        Self::extract_attributes_from_declaration(state, node, &id);
+
+        // Extract enum members from the body.
+        state.node_stack.push((name, id));
+        if let Some(body) = node.child_by_field_name("body") {
+            Self::extract_enum_members(state, body);
+        }
+        state.node_stack.pop();
+    }
+
+    /// Extract enum members from an `enum_member_declaration_list`.
+    fn extract_enum_members(state: &mut ExtractionState, body: TsNode<'_>) {
+        let mut cursor = body.walk();
+        if cursor.goto_first_child() {
+            loop {
+                let child = cursor.node();
+                if child.kind() == "enum_member_declaration" {
+                    Self::extract_single_enum_member(state, child);
+                }
+                if !cursor.goto_next_sibling() {
+                    break;
+                }
+            }
+        }
+    }
+
+    /// Extract a single enum member as an `EnumVariant` node.
+    fn extract_single_enum_member(state: &mut ExtractionState, node: TsNode<'_>) {
+        let name = Self::extract_name(state, node).unwrap_or_else(|| {
+            // Fallback: try to get the identifier child directly
+            let mut cursor = node.walk();
+            if cursor.goto_first_child() {
+                loop {
+                    let child = cursor.node();
+                    if child.kind() == "identifier" {
+                        return state.node_text(child);
+                    }
+                    if !cursor.goto_next_sibling() {
+                        break;
+                    }
+                }
+            }
+            "<anonymous>".to_string()
+        });
+        let start_line = node.start_position().row as u32;
+        let end_line = node.end_position().row as u32;
+        let start_column = node.start_position().column as u32;
+        let end_column = node.end_position().column as u32;
+        let qualified_name = format!("{}::{}", state.qualified_prefix(), name);
+        let id = state.issue_node_id(&NodeKind::EnumVariant, &name, start_line);
+
+        let graph_node = Node {
+            id: id.clone(),
+            kind: NodeKind::EnumVariant,
+            name,
+            qualified_name,
+            file_path: state.file_path.clone(),
+            start_line,
+            attrs_start_line: start_line,
+            end_line,
+            start_column,
+            end_column,
+            signature: Some(Self::node_str(state, node).trim().to_string()),
+            docstring: None,
+            visibility: Visibility::Pub,
+            is_async: false,
+            branches: 0,
+            loops: 0,
+            returns: 0,
+            max_nesting: 0,
+            unsafe_blocks: 0,
+            unchecked_calls: 0,
+            assertions: 0,
+            cognitive_complexity: 0,
+            distinct_operators: 0,
+            distinct_operands: 0,
+            total_operators: 0,
+            total_operands: 0,
+            updated_at: state.timestamp,
+            parent_id: None,
+        };
+        state.nodes.push(graph_node);
+
+        // Contains edge from parent (the enum).
+        if let Some(parent_id) = state.parent_node_id() {
+            state.edges.push(Edge {
+                source: parent_id.to_string(),
+                target: id,
+                kind: EdgeKind::Contains,
+                line: Some(start_line),
+                resolved_by: None,
+            });
+        }
+    }
+
+    /// Extract a method declaration.
+    fn visit_method<'tree>(
+        state: &mut ExtractionState,
+        node: TsNode<'tree>,
+        owner_scope: Option<&mut OwnerScope<'tree>>,
+    ) {
+        let name = Self::extract_name(state, node).unwrap_or_else(|| "<anonymous>".to_string());
+        let visibility = Self::extract_csharp_visibility(node, state);
+        let docstring = Self::extract_xml_docstring(state, node);
+        let signature = Some(Self::extract_declaration_signature(state, node));
+        let start_line = node.start_position().row as u32;
+        let end_line = node.end_position().row as u32;
+        let start_column = node.start_position().column as u32;
+        let end_column = node.end_position().column as u32;
+        let qualified_name = format!("{}::{}", state.qualified_prefix(), name);
+
+        let is_async = Self::has_modifier(node, state, "async");
+
+        // If inside a class/struct, it's a Method; otherwise Function
+        let kind = if state.class_depth > 0 {
+            NodeKind::Method
+        } else {
+            NodeKind::Function
+        };
+
+        let id = state.issue_node_id(&kind, &name, start_line);
+        let metrics = count_complexity(node, &CSHARP_COMPLEXITY, &state.source);
+
+        let graph_node = Node {
+            id: id.clone(),
+            kind,
+            name: name.clone(),
+            qualified_name,
+            file_path: state.file_path.clone(),
+            start_line,
+            attrs_start_line: start_line,
+            end_line,
+            start_column,
+            end_column,
+            signature,
+            docstring,
+            visibility,
+            is_async,
+            branches: metrics.branches,
+            loops: metrics.loops,
+            returns: metrics.returns,
+            max_nesting: metrics.max_nesting,
+            unsafe_blocks: metrics.unsafe_blocks,
+            unchecked_calls: metrics.unchecked_calls,
+            assertions: metrics.assertions,
+            cognitive_complexity: metrics.cognitive_complexity,
+            distinct_operators: metrics.distinct_operators,
+            distinct_operands: metrics.distinct_operands,
+            total_operators: metrics.total_operators,
+            total_operands: metrics.total_operands,
+            updated_at: state.timestamp,
+            parent_id: None,
+        };
+        state.nodes.push(graph_node);
+
+        // Contains edge from parent.
+        if let Some(parent_id) = state.parent_node_id() {
+            state.edges.push(Edge {
+                source: parent_id.to_string(),
+                target: id.clone(),
+                kind: EdgeKind::Contains,
+                line: Some(start_line),
+                resolved_by: None,
+            });
+        }
+
+        // Extract attributes on this method and its parameters.
+        Self::extract_attributes_from_declaration(state, node, &id);
+        Self::extract_parameter_attributes(state, node, &id);
+
+        // Extract call sites from the method body.
+        if let Some(body) = node.child_by_field_name("body") {
+            let owner_ref = owner_scope.map(|scope| {
+                scope.ensure_loaded(state);
+                &*scope
+            });
+            state.node_stack.push((name.clone(), id.clone()));
+            Self::extract_callable_body(state, node, body, &id, owner_ref);
+            state.node_stack.pop();
+            super::winforms::extract(state, body, &name, &id);
+        }
+    }
+
+    /// Extract a constructor declaration.
+    fn visit_constructor<'tree>(
+        state: &mut ExtractionState,
+        node: TsNode<'tree>,
+        owner_scope: Option<&mut OwnerScope<'tree>>,
+    ) {
+        let name = Self::extract_name(state, node).unwrap_or_else(|| "<anonymous>".to_string());
+        let visibility = Self::extract_csharp_visibility(node, state);
+        let docstring = Self::extract_xml_docstring(state, node);
+        let signature = Some(Self::extract_declaration_signature(state, node));
+        let start_line = node.start_position().row as u32;
+        let end_line = node.end_position().row as u32;
+        let start_column = node.start_position().column as u32;
+        let end_column = node.end_position().column as u32;
+        let qualified_name = format!("{}::{}", state.qualified_prefix(), name);
+        let id = state.issue_node_id(&NodeKind::Constructor, &name, start_line);
+        let metrics = count_complexity(node, &CSHARP_COMPLEXITY, &state.source);
+
+        let graph_node = Node {
+            id: id.clone(),
+            kind: NodeKind::Constructor,
+            name: name.clone(),
+            qualified_name,
+            file_path: state.file_path.clone(),
+            start_line,
+            attrs_start_line: start_line,
+            end_line,
+            start_column,
+            end_column,
+            signature,
+            docstring,
+            visibility,
+            is_async: false,
+            branches: metrics.branches,
+            loops: metrics.loops,
+            returns: metrics.returns,
+            max_nesting: metrics.max_nesting,
+            unsafe_blocks: metrics.unsafe_blocks,
+            unchecked_calls: metrics.unchecked_calls,
+            assertions: metrics.assertions,
+            cognitive_complexity: metrics.cognitive_complexity,
+            distinct_operators: metrics.distinct_operators,
+            distinct_operands: metrics.distinct_operands,
+            total_operators: metrics.total_operators,
+            total_operands: metrics.total_operands,
+            updated_at: state.timestamp,
+            parent_id: None,
+        };
+        state.nodes.push(graph_node);
+
+        // Contains edge from parent.
+        if let Some(parent_id) = state.parent_node_id() {
+            state.edges.push(Edge {
+                source: parent_id.to_string(),
+                target: id.clone(),
+                kind: EdgeKind::Contains,
+                line: Some(start_line),
+                resolved_by: None,
+            });
+        }
+
+        // Extract attributes on this constructor and its parameters.
+        Self::extract_attributes_from_declaration(state, node, &id);
+        Self::extract_parameter_attributes(state, node, &id);
+
+        // Extract call sites from the constructor body.
+        if let Some(body) = node.child_by_field_name("body") {
+            let owner_ref = owner_scope.map(|scope| {
+                scope.ensure_loaded(state);
+                &*scope
+            });
+            state.node_stack.push((name, id.clone()));
+            Self::extract_callable_body(state, node, body, &id, owner_ref);
+            state.node_stack.pop();
+        }
+    }
+
+    /// Extract a property declaration.
+    fn visit_property<'tree>(
+        state: &mut ExtractionState,
+        node: TsNode<'tree>,
+        owner_scope: Option<&mut OwnerScope<'tree>>,
+    ) {
+        let name = Self::extract_name(state, node).unwrap_or_else(|| "<anonymous>".to_string());
+        let type_str = node
+            .child_by_field_name("type")
+            .map(|n| Self::node_str(state, n))
+            .unwrap_or_default();
+        let sig = format!("{type_str} {name}");
+        Self::push_property_node(state, node, name, sig, owner_scope);
+    }
+
+    /// Extract an indexer declaration (`T this[int i] { get; set; }`) as a
+    /// `CSharpProperty` named `this`, so calls in its accessors have a
+    /// caller (#637).
+    fn visit_indexer<'tree>(
+        state: &mut ExtractionState,
+        node: TsNode<'tree>,
+        owner_scope: Option<&mut OwnerScope<'tree>>,
+    ) {
+        let type_str = node
+            .child_by_field_name("type")
+            .map(|n| Self::node_str(state, n))
+            .unwrap_or_default();
+        let params = node
+            .child_by_field_name("parameters")
+            .map(|n| Self::node_str(state, n))
+            .unwrap_or_default();
+        let sig = format!("{type_str} this{params}");
+        Self::push_property_node(state, node, "this".to_string(), sig, owner_scope);
+    }
+
+    /// Push a `CSharpProperty` node for a property or indexer declaration,
+    /// its `Contains` edge, and the call sites in its accessor bodies.
+    fn push_property_node<'tree>(
+        state: &mut ExtractionState,
+        node: TsNode<'tree>,
+        name: String,
+        sig: String,
+        owner_scope: Option<&mut OwnerScope<'tree>>,
+    ) {
+        let visibility = Self::extract_csharp_visibility(node, state);
+        let docstring = Self::extract_xml_docstring(state, node);
+        let start_line = node.start_position().row as u32;
+        let end_line = node.end_position().row as u32;
+        let start_column = node.start_position().column as u32;
+        let end_column = node.end_position().column as u32;
+        let qualified_name = format!("{}::{}", state.qualified_prefix(), name);
+        let id = state.issue_node_id(&NodeKind::CSharpProperty, &name, start_line);
+
+        let graph_node = Node {
+            id: id.clone(),
+            kind: NodeKind::CSharpProperty,
+            name: name.clone(),
+            qualified_name,
+            file_path: state.file_path.clone(),
+            start_line,
+            attrs_start_line: start_line,
+            end_line,
+            start_column,
+            end_column,
+            signature: Some(sig),
+            docstring,
+            visibility,
+            is_async: false,
+            branches: 0,
+            loops: 0,
+            returns: 0,
+            max_nesting: 0,
+            unsafe_blocks: 0,
+            unchecked_calls: 0,
+            assertions: 0,
+            cognitive_complexity: 0,
+            distinct_operators: 0,
+            distinct_operands: 0,
+            total_operators: 0,
+            total_operands: 0,
+            updated_at: state.timestamp,
+            parent_id: None,
+        };
+        state.nodes.push(graph_node);
+
+        // Contains edge from parent.
+        if let Some(parent_id) = state.parent_node_id() {
+            state.edges.push(Edge {
+                source: parent_id.to_string(),
+                target: id.clone(),
+                kind: EdgeKind::Contains,
+                line: Some(start_line),
+                resolved_by: None,
+            });
+        }
+
+        // Extract attributes on this property/indexer.
+        Self::extract_attributes_from_declaration(state, node, &id);
+
+        state.node_stack.push((name, id.clone()));
+        Self::extract_member_call_sites(state, node, &id, owner_scope);
+        state.node_stack.pop();
+    }
+
+    /// Extract field declarations.
+    fn visit_field(state: &mut ExtractionState, node: TsNode<'_>) {
+        let visibility = Self::extract_csharp_visibility(node, state);
+
+        // In C# tree-sitter, field_declaration contains a variable_declaration
+        // which has variable_declarator children.
+        let mut cursor = node.walk();
+        if cursor.goto_first_child() {
+            loop {
+                let child = cursor.node();
+                if child.kind() == "variable_declaration" {
+                    Self::extract_variable_declarators(state, child, &visibility, node);
+                }
+                if !cursor.goto_next_sibling() {
+                    break;
+                }
+            }
+        }
+    }
+
+    /// Extract variable declarators from a `variable_declaration` node.
+    fn extract_variable_declarators(
+        state: &mut ExtractionState,
+        node: TsNode<'_>,
+        visibility: &Visibility,
+        field_decl: TsNode<'_>,
+    ) {
+        let start_line = field_decl.start_position().row as u32;
+        let end_line = field_decl.end_position().row as u32;
+        let start_column = field_decl.start_position().column as u32;
+        let end_column = field_decl.end_position().column as u32;
+        let signature_text = Self::node_str(state, field_decl).trim().to_string();
+        let mut cursor = node.walk();
+        if cursor.goto_first_child() {
+            loop {
+                let child = cursor.node();
+                if child.kind() == "variable_declarator" {
+                    let field_name = child
+                        .child_by_field_name("name")
+                        .or_else(|| {
+                            // Try direct identifier child
+                            let mut inner = child.walk();
+                            if inner.goto_first_child() {
+                                loop {
+                                    let ic = inner.node();
+                                    if ic.kind() == "identifier" {
+                                        return Some(ic);
+                                    }
+                                    if !inner.goto_next_sibling() {
+                                        break;
+                                    }
+                                }
+                            }
+                            None
+                        })
+                        .map_or_else(|| state.node_text(child), |n| state.node_text(n));
+
+                    let qualified_name = format!("{}::{}", state.qualified_prefix(), field_name);
+                    let id = state.issue_node_id(&NodeKind::Field, &field_name, start_line);
+
+                    let graph_node = Node {
+                        id: id.clone(),
+                        kind: NodeKind::Field,
+                        name: field_name,
+                        qualified_name,
+                        file_path: state.file_path.clone(),
+                        start_line,
+                        attrs_start_line: start_line,
+                        end_line,
+                        start_column,
+                        end_column,
+                        signature: Some(signature_text.clone()),
+                        docstring: None,
+                        visibility: visibility.clone(),
+                        is_async: false,
+                        branches: 0,
+                        loops: 0,
+                        returns: 0,
+                        max_nesting: 0,
+                        unsafe_blocks: 0,
+                        unchecked_calls: 0,
+                        assertions: 0,
+                        cognitive_complexity: 0,
+                        distinct_operators: 0,
+                        distinct_operands: 0,
+                        total_operators: 0,
+                        total_operands: 0,
+                        updated_at: state.timestamp,
+                        parent_id: None,
+                    };
+                    state.nodes.push(graph_node);
+
+                    // Contains edge from parent.
+                    if let Some(parent_id) = state.parent_node_id() {
+                        state.edges.push(Edge {
+                            source: parent_id.to_string(),
+                            target: id,
+                            kind: EdgeKind::Contains,
+                            line: Some(start_line),
+                            resolved_by: None,
+                        });
+                    }
+                }
+                if !cursor.goto_next_sibling() {
+                    break;
+                }
+            }
+        }
+    }
+
+    /// Node kind of a record declaration: a `record struct` is a value type
+    /// and is stored as a [`NodeKind::Struct`], a `record` or `record class`
+    /// as a [`NodeKind::Record`]. tree-sitter-c-sharp 0.23 parses both as
+    /// `record_declaration` and marks the value type with a `struct` token.
+    fn record_node_kind(node: TsNode<'_>) -> NodeKind {
+        let mut cursor = node.walk();
+        let is_struct = node.kind() == "record_struct_declaration"
+            || node
+                .children(&mut cursor)
+                .any(|child| !child.is_named() && child.kind() == "struct");
+        if is_struct {
+            NodeKind::Struct
+        } else {
+            NodeKind::Record
+        }
+    }
+
+    /// Extract a record declaration.
+    fn visit_record(state: &mut ExtractionState, node: TsNode<'_>) {
+        let name = Self::extract_name(state, node).unwrap_or_else(|| "<anonymous>".to_string());
+        let visibility = Self::extract_csharp_visibility(node, state);
+        let docstring = Self::extract_xml_docstring(state, node);
+        let signature = Some(Self::extract_declaration_signature(state, node));
+        let start_line = node.start_position().row as u32;
+        let end_line = node.end_position().row as u32;
+        let start_column = node.start_position().column as u32;
+        let end_column = node.end_position().column as u32;
+        let qualified_name = format!("{}::{}", state.qualified_prefix(), name);
+        let kind = Self::record_node_kind(node);
+        let is_record_class = kind == NodeKind::Record;
+        let id = state.issue_node_id(&kind, &name, start_line);
+
+        let graph_node = Node {
+            id: id.clone(),
+            kind,
+            name: name.clone(),
+            qualified_name,
+            file_path: state.file_path.clone(),
+            start_line,
+            attrs_start_line: start_line,
+            end_line,
+            start_column,
+            end_column,
+            signature,
+            docstring,
+            visibility,
+            is_async: false,
+            branches: 0,
+            loops: 0,
+            returns: 0,
+            max_nesting: 0,
+            unsafe_blocks: 0,
+            unchecked_calls: 0,
+            assertions: 0,
+            cognitive_complexity: 0,
+            distinct_operators: 0,
+            distinct_operands: 0,
+            total_operators: 0,
+            total_operands: 0,
+            updated_at: state.timestamp,
+            parent_id: None,
+        };
+        state.nodes.push(graph_node);
+
+        // Contains edge from parent.
+        if let Some(parent_id) = state.parent_node_id() {
+            state.edges.push(Edge {
+                source: parent_id.to_string(),
+                target: id.clone(),
+                kind: EdgeKind::Contains,
+                line: Some(start_line),
+                resolved_by: None,
+            });
+        }
+
+        // Extract attributes on this record.
+        Self::extract_attributes_from_declaration(state, node, &id);
+
+        // Extract base list (record class can extend a base record and implement interfaces;
+        // record struct can only implement interfaces).
+        Self::extract_base_list(state, node, &id, is_record_class);
+
+        // Visit positional primary-constructor parameters (synthesized public init properties)
+        // and explicit record body if present.
+        state.node_stack.push((name, id));
+        state.class_depth += 1;
+        Self::extract_record_positional_properties(state, node);
+        if let Some(body) = node.child_by_field_name("body") {
+            let mut scope = OwnerScope::new(node);
+            Self::visit_children(state, body, Some(&mut scope));
+        }
+        state.class_depth -= 1;
+        state.node_stack.pop();
+    }
+
+    /// Extract a delegate declaration.
+    fn visit_delegate(state: &mut ExtractionState, node: TsNode<'_>) {
+        let name = Self::extract_name(state, node).unwrap_or_else(|| "<anonymous>".to_string());
+        let visibility = Self::extract_csharp_visibility(node, state);
+        let start_line = node.start_position().row as u32;
+        let end_line = node.end_position().row as u32;
+        let start_column = node.start_position().column as u32;
+        let end_column = node.end_position().column as u32;
+        let qualified_name = format!("{}::{}", state.qualified_prefix(), name);
+        let id = state.issue_node_id(&NodeKind::Delegate, &name, start_line);
+        let signature_text = Self::node_str(state, node)
+            .trim()
+            .trim_end_matches(';')
+            .trim()
+            .to_string();
+
+        let graph_node = Node {
+            id: id.clone(),
+            kind: NodeKind::Delegate,
+            name,
+            qualified_name,
+            file_path: state.file_path.clone(),
+            start_line,
+            attrs_start_line: start_line,
+            end_line,
+            start_column,
+            end_column,
+            signature: Some(signature_text),
+            docstring: None,
+            visibility,
+            is_async: false,
+            branches: 0,
+            loops: 0,
+            returns: 0,
+            max_nesting: 0,
+            unsafe_blocks: 0,
+            unchecked_calls: 0,
+            assertions: 0,
+            cognitive_complexity: 0,
+            distinct_operators: 0,
+            distinct_operands: 0,
+            total_operators: 0,
+            total_operands: 0,
+            updated_at: state.timestamp,
+            parent_id: None,
+        };
+        state.nodes.push(graph_node);
+
+        // Contains edge from parent.
+        if let Some(parent_id) = state.parent_node_id() {
+            state.edges.push(Edge {
+                source: parent_id.to_string(),
+                target: id,
+                kind: EdgeKind::Contains,
+                line: Some(start_line),
+                resolved_by: None,
+            });
+        }
+    }
+
+    /// Extract an event declaration.
+    fn visit_event<'tree>(
+        state: &mut ExtractionState,
+        node: TsNode<'tree>,
+        owner_scope: Option<&mut OwnerScope<'tree>>,
+    ) {
+        let signature = Some(Self::node_str(state, node).trim().to_string());
+        let name = Self::extract_event_name(state, node).unwrap_or_else(|| {
+            Self::node_str(state, node)
+                .split_whitespace()
+                .last()
+                .unwrap_or("<anonymous>")
+                .trim_end_matches(';')
+                .to_string()
+        });
+
+        let visibility = Self::extract_csharp_visibility(node, state);
+        let start_line = node.start_position().row as u32;
+        let end_line = node.end_position().row as u32;
+        let start_column = node.start_position().column as u32;
+        let end_column = node.end_position().column as u32;
+        let qualified_name = format!("{}::{}", state.qualified_prefix(), name);
+        let id = state.issue_node_id(&NodeKind::Event, &name, start_line);
+
+        let graph_node = Node {
+            id: id.clone(),
+            kind: NodeKind::Event,
+            name: name.clone(),
+            qualified_name,
+            file_path: state.file_path.clone(),
+            start_line,
+            attrs_start_line: start_line,
+            end_line,
+            start_column,
+            end_column,
+            signature,
+            docstring: None,
+            visibility,
+            is_async: false,
+            branches: 0,
+            loops: 0,
+            returns: 0,
+            max_nesting: 0,
+            unsafe_blocks: 0,
+            unchecked_calls: 0,
+            assertions: 0,
+            cognitive_complexity: 0,
+            distinct_operators: 0,
+            distinct_operands: 0,
+            total_operators: 0,
+            total_operands: 0,
+            updated_at: state.timestamp,
+            parent_id: None,
+        };
+        state.nodes.push(graph_node);
+
+        // Contains edge from parent.
+        if let Some(parent_id) = state.parent_node_id() {
+            state.edges.push(Edge {
+                source: parent_id.to_string(),
+                target: id.clone(),
+                kind: EdgeKind::Contains,
+                line: Some(start_line),
+                resolved_by: None,
+            });
+        }
+
+        // Extract attributes on this property/indexer.
+        Self::extract_attributes_from_declaration(state, node, &id);
+
+        // Calls in `add`/`remove` accessor bodies (#637). An
+        // `event_field_declaration` has no accessors, so this is a no-op there.
+        state.node_stack.push((name, id.clone()));
+        Self::extract_member_call_sites(state, node, &id, owner_scope);
+        state.node_stack.pop();
+    }
+
+    /// Extract attribute lists as `AnnotationUsage` nodes with Annotates edges.
+    fn visit_attribute_list(state: &mut ExtractionState, node: TsNode<'_>) {
+        // Find the next declaration sibling - that's the declaration this attribute annotates.
+        let target_id = Self::find_next_declaration_id(state, node);
+
+        let mut cursor = node.walk();
+        if cursor.goto_first_child() {
+            loop {
+                let child = cursor.node();
+                if child.kind() == "attribute" {
+                    let attr_name = Self::extract_attribute_name(state, child);
+                    let start_line = child.start_position().row as u32;
+                    let end_line = child.end_position().row as u32;
+                    let start_column = child.start_position().column as u32;
+                    let end_column = child.end_position().column as u32;
+                    let qualified_name = format!("{}::@{}", state.qualified_prefix(), attr_name);
+                    let id =
+                        state.issue_node_id(&NodeKind::AnnotationUsage, &attr_name, start_line);
+
+                    let graph_node = Node {
+                        id: id.clone(),
+                        kind: NodeKind::AnnotationUsage,
+                        name: attr_name.clone(),
+                        qualified_name,
+                        file_path: state.file_path.clone(),
+                        start_line,
+                        attrs_start_line: start_line,
+                        end_line,
+                        start_column,
+                        end_column,
+                        signature: Some(format!("[{}]", Self::node_str(state, child).trim())),
+                        docstring: None,
+                        visibility: Visibility::Private,
+                        is_async: false,
+                        branches: 0,
+                        loops: 0,
+                        returns: 0,
+                        max_nesting: 0,
+                        unsafe_blocks: 0,
+                        unchecked_calls: 0,
+                        assertions: 0,
+                        cognitive_complexity: 0,
+                        distinct_operators: 0,
+                        distinct_operands: 0,
+                        total_operators: 0,
+                        total_operands: 0,
+                        updated_at: state.timestamp,
+                        parent_id: None,
+                    };
+                    state.nodes.push(graph_node);
+
+                    // Annotates unresolved ref.
+                    state.unresolved_refs.push(UnresolvedRef {
+                        from_node_id: id.clone(),
+                        reference_name: attr_name,
+                        reference_kind: EdgeKind::Annotates,
+                        line: start_line,
+                        column: start_column,
+                        file_path: state.file_path.clone(),
+                    });
+
+                    // If we found the target, create a direct Annotates edge.
+                    if let Some(ref tid) = target_id {
+                        state.edges.push(Edge {
+                            source: id,
+                            target: tid.clone(),
+                            kind: EdgeKind::Annotates,
+                            line: Some(start_line),
+                            resolved_by: None,
+                        });
+                    }
+                }
+                if !cursor.goto_next_sibling() {
+                    break;
+                }
+            }
+        }
+    }
+
+    // ----------------------------
+    // Helper extraction methods
+    // ----------------------------
+
+    /// Borrow the UTF-8 text of a tree-sitter node without allocating.
+    #[inline]
+    fn node_str<'a>(state: &'a ExtractionState, node: TsNode<'_>) -> &'a str {
+        node.utf8_text(&state.source).unwrap_or("<invalid utf8>")
+    }
+
+    /// Extract the name of a node by looking for a "name" field child.
+    fn extract_name(state: &ExtractionState, node: TsNode<'_>) -> Option<String> {
+        node.child_by_field_name("name").map(|n| state.node_text(n))
+    }
+
+    /// Try to extract a `qualified_name` child for namespace declarations.
+    fn extract_qualified_name_child(state: &ExtractionState, node: TsNode<'_>) -> Option<String> {
+        let mut cursor = node.walk();
+        if cursor.goto_first_child() {
+            loop {
+                let child = cursor.node();
+                if child.kind() == "qualified_name" || child.kind() == "identifier" {
+                    return Some(state.node_text(child));
+                }
+                if !cursor.goto_next_sibling() {
+                    break;
+                }
+            }
+        }
+        None
+    }
+
+    /// Extract the event name from an event declaration.
+    fn extract_event_name(state: &ExtractionState, node: TsNode<'_>) -> Option<String> {
+        // Try the "name" field first
+        if let Some(name_node) = node.child_by_field_name("name") {
+            return Some(state.node_text(name_node));
+        }
+        // For event_field_declaration, look for variable_declaration > variable_declarator
+        let mut cursor = node.walk();
+        if cursor.goto_first_child() {
+            loop {
+                let child = cursor.node();
+                if child.kind() == "variable_declaration" {
+                    let mut inner = child.walk();
+                    if inner.goto_first_child() {
+                        loop {
+                            let ic = inner.node();
+                            if ic.kind() == "variable_declarator" {
+                                if let Some(name_node) = ic.child_by_field_name("name") {
+                                    return Some(state.node_text(name_node));
+                                }
+                                // Try identifier child
+                                let mut deep = ic.walk();
+                                if deep.goto_first_child() {
+                                    loop {
+                                        let dc = deep.node();
+                                        if dc.kind() == "identifier" {
+                                            return Some(state.node_text(dc));
+                                        }
+                                        if !deep.goto_next_sibling() {
+                                            break;
+                                        }
+                                    }
+                                }
+                                return Some(state.node_text(ic));
+                            }
+                            if !inner.goto_next_sibling() {
+                                break;
+                            }
+                        }
+                    }
+                }
+                if !cursor.goto_next_sibling() {
+                    break;
+                }
+            }
+        }
+        None
+    }
+
+    /// Extract C# visibility from modifier keywords.
+    fn extract_csharp_visibility(node: TsNode<'_>, state: &ExtractionState) -> Visibility {
+        let mut cursor = node.walk();
+        if cursor.goto_first_child() {
+            loop {
+                let child = cursor.node();
+                if child.kind() == "modifier" {
+                    match &state.source[child.byte_range()] {
+                        b"public" => return Visibility::Pub,
+                        b"private" => return Visibility::Private,
+                        b"internal" => return Visibility::PubCrate,
+                        b"protected" => return Visibility::PubSuper,
+                        _ => {}
+                    }
+                }
+                if !cursor.goto_next_sibling() {
+                    break;
+                }
+            }
+        }
+        // Interface members without an explicit access modifier are implicitly public in C#.
+        if node
+            .parent()
+            .and_then(|p| p.parent())
+            .is_some_and(|gp| gp.kind() == "interface_declaration")
+        {
+            return Visibility::Pub;
+        }
+        // No modifier -> Private for class members
+        Visibility::Private
+    }
+
+    /// Check if a node has a specific modifier keyword.
+    fn has_modifier(node: TsNode<'_>, state: &ExtractionState, modifier: &str) -> bool {
+        let modifier_bytes = modifier.as_bytes();
+        let mut cursor = node.walk();
+        if cursor.goto_first_child() {
+            loop {
+                let child = cursor.node();
+                if child.kind() == "modifier" && &state.source[child.byte_range()] == modifier_bytes
+                {
+                    return true;
+                }
+                if !cursor.goto_next_sibling() {
+                    break;
+                }
+            }
+        }
+        false
+    }
+
+    /// Extract the declaration signature (text from start up to the opening `{`).
+    fn extract_declaration_signature(state: &ExtractionState, node: TsNode<'_>) -> String {
+        let bytes = &state.source[node.byte_range()];
+        if let Some(brace_pos) = bytes.iter().position(|&b| b == b'{') {
+            std::str::from_utf8(&bytes[..brace_pos])
+                .unwrap_or("<invalid utf8>")
+                .trim()
+                .to_string()
+        } else {
+            std::str::from_utf8(bytes)
+                .unwrap_or("<invalid utf8>")
+                .trim_end_matches(';')
+                .trim()
+                .to_string()
+        }
+    }
+
+    /// Extract XML doc comments (/// ...) preceding a declaration.
+    fn extract_xml_docstring(state: &ExtractionState, node: TsNode<'_>) -> Option<String> {
+        let mut comments: Vec<&str> = Vec::new();
+        let mut current = node.prev_sibling();
+        while let Some(sibling) = current {
+            let kind = sibling.kind();
+            if kind == "attribute_list" {
+                // Skip attribute lists between comments and the declaration
+                current = sibling.prev_sibling();
+                continue;
+            }
+            if kind != "comment" && kind != "ERROR" {
+                break;
+            }
+            let trimmed = Self::node_str(state, sibling).trim();
+            if trimmed.starts_with("///") {
+                comments.push(trimmed);
+                current = sibling.prev_sibling();
+            } else {
+                break;
+            }
+        }
+
+        if comments.is_empty() {
+            return None;
+        }
+
+        // Comments are collected in reverse order (bottom-up), so reverse them.
+        comments.reverse();
+
+        // Clean the comments: strip ///, strip XML tags for clean text.
+        let mut result = String::new();
+        for line in comments {
+            let stripped = line.strip_prefix("///").unwrap_or(line).trim();
+            // Strip XML tags like <summary>, </summary>, <param>, etc.
+            let cleaned = Self::strip_xml_tags(stripped);
+            if !cleaned.is_empty() {
+                if !result.is_empty() {
+                    result.push('\n');
+                }
+                result.push_str(&cleaned);
+            }
+        }
+
+        if result.is_empty() {
+            None
+        } else {
+            Some(result)
+        }
+    }
+
+    /// Strip XML tags from a string.
+    fn strip_xml_tags(s: &str) -> std::borrow::Cow<'_, str> {
+        if !s.contains(['<', '>']) {
+            return std::borrow::Cow::Borrowed(s.trim());
+        }
+        let mut result = String::with_capacity(s.len());
+        let mut in_tag = false;
+        for c in s.chars() {
+            if c == '<' {
+                in_tag = true;
+            } else if c == '>' {
+                in_tag = false;
+            } else if !in_tag {
+                result.push(c);
+            }
+        }
+        let trimmed = result.trim();
+        if trimmed.len() == result.len() {
+            std::borrow::Cow::Owned(result)
+        } else {
+            std::borrow::Cow::Owned(trimmed.to_string())
+        }
+    }
+
+    /// Extract base list (extends/implements) from a type declaration.
+    /// For classes, the first base type is Extends, the rest are Implements.
+    /// For structs/interfaces, all are Implements.
+    fn extract_base_list(
+        state: &mut ExtractionState,
+        node: TsNode<'_>,
+        type_id: &str,
+        is_class: bool,
+    ) {
+        let mut cursor = node.walk();
+        if cursor.goto_first_child() {
+            loop {
+                let child = cursor.node();
+                if child.kind() == "base_list" {
+                    Self::extract_base_types(state, child, type_id, is_class);
+                }
+                if !cursor.goto_next_sibling() {
+                    break;
+                }
+            }
+        }
+    }
+
+    /// Extract types from a `base_list` node.
+    fn extract_base_types(
+        state: &mut ExtractionState,
+        node: TsNode<'_>,
+        type_id: &str,
+        is_class: bool,
+    ) {
+        let mut is_first = true;
+        let mut cursor = node.walk();
+        if cursor.goto_first_child() {
+            loop {
+                let child = cursor.node();
+                // `record R(int X) : Base(X)` wraps the base in a
+                // `primary_constructor_base_type` with the constructor
+                // arguments (#1310).
+                let base = match child.kind() {
+                    "identifier" | "generic_name" | "qualified_name" => Some(child),
+                    "primary_constructor_base_type" => child.child_by_field_name("type"),
+                    _ => None,
+                };
+                if let Some(base) = base.filter(TsNode::is_named) {
+                    // `IProducer<TRecord>` names the type `IProducer`; the
+                    // type arguments would keep the ref from ever matching
+                    // the declaration (#643).
+                    let type_name = strip_type_arguments(Self::node_str(state, base));
+                    // A class's first base may be a class or an interface;
+                    // the syntax cannot tell them apart, so it is recorded as
+                    // `Extends` and the resolver turns it into `Implements`
+                    // when the target is an interface (#643).
+                    let edge_kind = if is_class && is_first {
+                        is_first = false;
+                        EdgeKind::Extends
+                    } else {
+                        EdgeKind::Implements
+                    };
+
+                    state.unresolved_refs.push(UnresolvedRef {
+                        from_node_id: type_id.to_string(),
+                        reference_name: type_name,
+                        reference_kind: edge_kind,
+                        line: base.start_position().row as u32,
+                        column: base.start_position().column as u32,
+                        file_path: state.file_path.clone(),
+                    });
+                }
+                if !cursor.goto_next_sibling() {
+                    break;
+                }
+            }
+        }
+    }
+
+    /// Find the direct `parameter_list` child of a method, constructor, or record declaration.
+    fn find_parameter_list<'a>(node: TsNode<'a>) -> Option<TsNode<'a>> {
+        if let Some(params) = node.child_by_field_name("parameters") {
+            return Some(params);
+        }
+        let mut cursor = node.walk();
+        if cursor.goto_first_child() {
+            loop {
+                let child = cursor.node();
+                if child.kind() == "parameter_list" {
+                    return Some(child);
+                }
+                if !cursor.goto_next_sibling() {
+                    break;
+                }
+            }
+        }
+        None
+    }
+
+    /// Extract attributes attached to parameters of a method/constructor declaration.
+    fn extract_parameter_attributes(
+        state: &mut ExtractionState,
+        node: TsNode<'_>,
+        target_id: &str,
+    ) {
+        let Some(params) = Self::find_parameter_list(node) else {
+            return;
+        };
+        let mut cursor = params.walk();
+        if cursor.goto_first_child() {
+            loop {
+                let param = cursor.node();
+                if param.kind() == "parameter" {
+                    Self::extract_attributes_from_declaration(state, param, target_id);
+                }
+                if !cursor.goto_next_sibling() {
+                    break;
+                }
+            }
+        }
+    }
+
+    /// Extract synthesized public properties from a C# positional record's `parameter_list`.
+    fn extract_record_positional_properties(state: &mut ExtractionState, node: TsNode<'_>) {
+        let Some(params) = Self::find_parameter_list(node) else {
+            return;
+        };
+        let mut cursor = params.walk();
+        if cursor.goto_first_child() {
+            loop {
+                let param = cursor.node();
+                if param.kind() == "parameter" {
+                    if let Some(prop_name) = Self::extract_name(state, param) {
+                        let type_str = param
+                            .child_by_field_name("type")
+                            .map(|t| Self::node_str(state, t))
+                            .unwrap_or_default();
+                        let sig = if type_str.is_empty() {
+                            prop_name.clone()
+                        } else {
+                            format!("{type_str} {prop_name}")
+                        };
+                        let start_line = param.start_position().row as u32;
+                        let end_line = param.end_position().row as u32;
+                        let start_column = param.start_position().column as u32;
+                        let end_column = param.end_position().column as u32;
+                        let qualified_name = format!("{}::{}", state.qualified_prefix(), prop_name);
+                        let prop_id =
+                            state.issue_node_id(&NodeKind::CSharpProperty, &prop_name, start_line);
+                        state.nodes.push(Node {
+                            id: prop_id.clone(),
+                            kind: NodeKind::CSharpProperty,
+                            name: prop_name,
+                            qualified_name,
+                            file_path: state.file_path.clone(),
+                            start_line,
+                            attrs_start_line: start_line,
+                            end_line,
+                            start_column,
+                            end_column,
+                            signature: Some(sig),
+                            docstring: None,
+                            visibility: Visibility::Pub,
+                            is_async: false,
+                            branches: 0,
+                            loops: 0,
+                            returns: 0,
+                            max_nesting: 0,
+                            unsafe_blocks: 0,
+                            unchecked_calls: 0,
+                            assertions: 0,
+                            cognitive_complexity: 0,
+                            distinct_operators: 0,
+                            distinct_operands: 0,
+                            total_operators: 0,
+                            total_operands: 0,
+                            updated_at: state.timestamp,
+                            parent_id: None,
+                        });
+                        if let Some(parent_id) = state.parent_node_id() {
+                            state.edges.push(Edge {
+                                source: parent_id.to_string(),
+                                target: prop_id.clone(),
+                                kind: EdgeKind::Contains,
+                                line: Some(start_line),
+                                resolved_by: None,
+                            });
+                        }
+                        Self::extract_attributes_from_declaration(state, param, &prop_id);
+                    }
+                }
+                if !cursor.goto_next_sibling() {
+                    break;
+                }
+            }
+        }
+    }
+
+    /// Extract attributes from a declaration node's `attribute_list` children.
+    /// Creates `AnnotationUsage` nodes and Annotates edges pointing to the target declaration.
+    fn extract_attributes_from_declaration(
+        state: &mut ExtractionState,
+        node: TsNode<'_>,
+        target_id: &str,
+    ) {
+        let mut cursor = node.walk();
+        if cursor.goto_first_child() {
+            loop {
+                let child = cursor.node();
+                if child.kind() == "attribute_list" {
+                    Self::visit_attribute_list_for_target(state, child, target_id);
+                }
+                if !cursor.goto_next_sibling() {
+                    break;
+                }
+            }
+        }
+    }
+
+    /// Visit an `attribute_list` node and create `AnnotationUsage` nodes targeting a known declaration.
+    fn visit_attribute_list_for_target(
+        state: &mut ExtractionState,
+        node: TsNode<'_>,
+        target_id: &str,
+    ) {
+        let mut cursor = node.walk();
+        if cursor.goto_first_child() {
+            loop {
+                let child = cursor.node();
+                if child.kind() == "attribute" {
+                    let attr_name = Self::extract_attribute_name(state, child);
+                    let start_line = child.start_position().row as u32;
+                    let end_line = child.end_position().row as u32;
+                    let start_column = child.start_position().column as u32;
+                    let end_column = child.end_position().column as u32;
+                    let qualified_name = format!("{}::@{}", state.qualified_prefix(), attr_name);
+                    let id =
+                        state.issue_node_id(&NodeKind::AnnotationUsage, &attr_name, start_line);
+
+                    let graph_node = Node {
+                        id: id.clone(),
+                        kind: NodeKind::AnnotationUsage,
+                        name: attr_name,
+                        qualified_name,
+                        file_path: state.file_path.clone(),
+                        start_line,
+                        attrs_start_line: start_line,
+                        end_line,
+                        start_column,
+                        end_column,
+                        signature: Some(Self::node_str(state, child).trim().to_string()),
+                        docstring: None,
+                        visibility: Visibility::Pub,
+                        is_async: false,
+                        branches: 0,
+                        loops: 0,
+                        returns: 0,
+                        max_nesting: 0,
+                        unsafe_blocks: 0,
+                        unchecked_calls: 0,
+                        assertions: 0,
+                        cognitive_complexity: 0,
+                        distinct_operators: 0,
+                        distinct_operands: 0,
+                        total_operators: 0,
+                        total_operands: 0,
+                        updated_at: state.timestamp,
+                        parent_id: None,
+                    };
+                    state.nodes.push(graph_node);
+
+                    // Annotates edge from annotation to target declaration.
+                    state.edges.push(Edge {
+                        source: id.clone(),
+                        target: target_id.to_string(),
+                        kind: EdgeKind::Annotates,
+                        line: Some(start_line),
+                        resolved_by: None,
+                    });
+
+                    // Contains edge from parent.
+                    if let Some(parent_id) = state.parent_node_id() {
+                        state.edges.push(Edge {
+                            source: parent_id.to_string(),
+                            target: id,
+                            kind: EdgeKind::Contains,
+                            line: Some(start_line),
+                            resolved_by: None,
+                        });
+                    }
+                }
+                if !cursor.goto_next_sibling() {
+                    break;
+                }
+            }
+        }
+    }
+
+    /// Extract the attribute name from an attribute node.
+    fn extract_attribute_name(state: &ExtractionState, node: TsNode<'_>) -> String {
+        if let Some(name_node) = node.child_by_field_name("name") {
+            return state.node_text(name_node);
+        }
+        // Fallback: find the first named child that is an identifier
+        let mut cursor = node.walk();
+        if cursor.goto_first_child() {
+            loop {
+                let child = cursor.node();
+                if child.kind() == "identifier" || child.kind() == "qualified_name" {
+                    return state.node_text(child);
+                }
+                if !cursor.goto_next_sibling() {
+                    break;
+                }
+            }
+        }
+        state.node_text(node).trim().to_string()
+    }
+
+    /// Find the next declaration sibling after an `attribute_list` and compute its ID.
+    fn find_next_declaration_id(state: &ExtractionState, node: TsNode<'_>) -> Option<String> {
+        let mut current = node.next_named_sibling();
+        while let Some(sibling) = current {
+            match sibling.kind() {
+                "attribute_list" => {
+                    current = sibling.next_named_sibling();
+                }
+                "class_declaration"
+                | "struct_declaration"
+                | "interface_declaration"
+                | "enum_declaration"
+                | "method_declaration"
+                | "constructor_declaration"
+                | "property_declaration"
+                | "field_declaration"
+                | "record_declaration"
+                | "record_struct_declaration"
+                | "delegate_declaration"
+                | "event_declaration"
+                | "event_field_declaration" => {
+                    let name = Self::extract_name(state, sibling)
+                        .unwrap_or_else(|| "<anonymous>".to_string());
+                    let kind = match sibling.kind() {
+                        "class_declaration" => {
+                            if state.class_depth > 0 {
+                                NodeKind::InnerClass
+                            } else {
+                                NodeKind::Class
+                            }
+                        }
+                        "struct_declaration" => NodeKind::Struct,
+                        "interface_declaration" => NodeKind::Interface,
+                        "enum_declaration" => NodeKind::Enum,
+                        "method_declaration" => {
+                            if state.class_depth > 0 {
+                                NodeKind::Method
+                            } else {
+                                NodeKind::Function
+                            }
+                        }
+                        "constructor_declaration" => NodeKind::Constructor,
+                        "property_declaration" => NodeKind::CSharpProperty,
+                        "record_declaration" | "record_struct_declaration" => {
+                            Self::record_node_kind(sibling)
+                        }
+                        "delegate_declaration" => NodeKind::Delegate,
+                        "event_declaration" | "event_field_declaration" => NodeKind::Event,
+                        _ => return None,
+                    };
+                    let start_line = sibling.start_position().row as u32;
+                    return Some(state.peek_node_id(&kind, &name, start_line));
+                }
+                _ => return None,
+            }
+        }
+        None
+    }
+
+    /// Record call sites in the bodies of a property, indexer, or event (#637).
+    ///
+    /// Walks each accessor's body (`get`/`set`/`init`/`add`/`remove`, block or
+    /// expression-bodied) and the declaration's `value` (an expression-bodied
+    /// member's `=> expr`, or a property initializer `= expr`), attributing
+    /// every call to `member_id`. Attributes and the declared type are left
+    /// out, so `[Display(Name = nameof(X))]` is not recorded as a call.
+    fn extract_member_call_sites<'tree>(
+        state: &mut ExtractionState,
+        node: TsNode<'tree>,
+        member_id: &str,
+        owner_scope: Option<&mut OwnerScope<'tree>>,
+    ) {
+        let accessors = node.child_by_field_name("accessors");
+        let value = node.child_by_field_name("value");
+        if accessors.is_none() && value.is_none() {
+            return;
+        }
+        let mut owner_scope = owner_scope;
+        let mut owner_loaded = false;
+        if let Some(accessors) = accessors {
+            let mut cursor = accessors.walk();
+            for accessor in accessors.named_children(&mut cursor) {
+                if accessor.kind() != "accessor_declaration" {
+                    continue;
+                }
+                if let Some(body) = accessor.child_by_field_name("body") {
+                    if !owner_loaded {
+                        if let Some(scope) = owner_scope.as_deref_mut() {
+                            scope.ensure_loaded(state);
+                        }
+                        owner_loaded = true;
+                    }
+                    let owner_ref = owner_scope.as_deref();
+                    Self::extract_member_expr_calls(state, node, body, member_id, owner_ref);
+                }
+            }
+        }
+        if let Some(value) = value {
+            if !owner_loaded {
+                if let Some(scope) = owner_scope.as_deref_mut() {
+                    scope.ensure_loaded(state);
+                }
+            }
+            let owner_ref = owner_scope.as_deref();
+            Self::extract_member_expr_calls(state, node, value, member_id, owner_ref);
+        }
+    }
+
+    /// Recursively find `invocation_expression` nodes among `node`'s
+    /// descendants and create unresolved Calls references.
+    fn extract_call_sites(state: &mut ExtractionState, node: TsNode<'_>, fn_node_id: &str) {
+        let mut cursor = node.walk();
+        if cursor.goto_first_child() {
+            loop {
+                Self::scan_call_site(state, cursor.node(), fn_node_id);
+                if !cursor.goto_next_sibling() {
+                    break;
+                }
+            }
+        }
+    }
+
+    /// Record `node` itself if it is a call site, then recurse into it.
+    fn scan_call_site(state: &mut ExtractionState, node: TsNode<'_>, fn_node_id: &str) {
+        match node.kind() {
+            "invocation_expression" => {
+                let callee_name = Self::extract_invocation_name(state, node);
+                state.unresolved_refs.push(UnresolvedRef {
+                    from_node_id: fn_node_id.to_string(),
+                    reference_name: callee_name,
+                    reference_kind: EdgeKind::Calls,
+                    line: node.start_position().row as u32,
+                    column: node.start_position().column as u32,
+                    file_path: state.file_path.clone(),
+                });
+                // Recurse for nested calls inside arguments.
+                Self::extract_call_sites(state, node, fn_node_id);
+            }
+            "object_creation_expression" => {
+                let type_name = Self::extract_object_creation_type(state, node);
+                state.unresolved_refs.push(UnresolvedRef {
+                    from_node_id: fn_node_id.to_string(),
+                    reference_name: format!("new {type_name}"),
+                    reference_kind: EdgeKind::Calls,
+                    line: node.start_position().row as u32,
+                    column: node.start_position().column as u32,
+                    file_path: state.file_path.clone(),
+                });
+                Self::extract_call_sites(state, node, fn_node_id);
+            }
+            "local_function_statement" => Self::visit_local_function(state, node, None),
+            // Skip other nested declarations.
+            "method_declaration" | "constructor_declaration" | "class_declaration" => {}
+            _ => {
+                Self::extract_call_sites(state, node, fn_node_id);
+            }
+        }
+    }
+
+    /// Extract the name from an `invocation_expression` node.
+    ///
+    /// Type arguments are not part of the name: `f.Create<T>(x)` records
+    /// `f.Create`, so the trailing segment can match the declaration (#642).
+    fn extract_invocation_name(state: &ExtractionState, node: TsNode<'_>) -> String {
+        // invocation_expression: function + argument_list
+        if let Some(func_node) = node.child_by_field_name("function") {
+            let name = match func_node.kind() {
+                "member_access_expression" => match (
+                    func_node.child_by_field_name("expression"),
+                    func_node.child_by_field_name("name"),
+                ) {
+                    (Some(recv), Some(name)) => format!(
+                        "{}.{}",
+                        Self::node_str(state, recv),
+                        Self::simple_member_name_str(state, name)
+                    ),
+                    _ => state.node_text(func_node),
+                },
+                "generic_name" => Self::simple_member_name_str(state, func_node).to_string(),
+                _ => state.node_text(func_node),
+            };
+            // `global::A.B()` is a dotted call, not a `::` type expression.
+            if let Some(rest) = name.strip_prefix("global::") {
+                return rest.to_string();
+            }
+            return name;
+        }
+        // Fallback: first child
+        if let Some(first) = node.child(0) {
+            if first.kind() != "argument_list" {
+                return state.node_text(first);
+            }
+        }
+        state.node_text(node)
+    }
+
+    /// Extract the type name from an `object_creation_expression`.
+    fn extract_object_creation_type(state: &ExtractionState, node: TsNode<'_>) -> String {
+        if let Some(type_node) = node.child_by_field_name("type") {
+            return state.node_text(type_node);
+        }
+        // Fallback: look for type identifier children.
+        let mut cursor = node.walk();
+        if cursor.goto_first_child() {
+            loop {
+                let child = cursor.node();
+                if child.is_named()
+                    && (child.kind() == "identifier"
+                        || child.kind() == "generic_name"
+                        || child.kind() == "qualified_name")
+                {
+                    return state.node_text(child);
+                }
+                if !cursor.goto_next_sibling() {
+                    break;
+                }
+            }
+        }
+        "<unknown>".to_string()
+    }
+}
+
+/// Variable name to the static type expression of its value: a class name,
+/// optionally followed by `::member` and `::method()` steps that the resolver
+/// evaluates against the indexed declarations (#642).
+///
+/// A name maps to `None` when it is declared in scope but its type cannot be
+/// told (a lambda parameter, `out var`, a pattern or catch variable, a `var`
+/// local with an opaque initializer). It still hides an inherited member of
+/// the same name, so a call on it never binds through that member (#670).
+type VarTypes = HashMap<String, Option<String>>;
+
+/// Per-body variable scope layered over the enclosing type's lazily cached
+/// member map, avoiding repeated clones of `member_types`.
+struct VarScope<'a> {
+    base: Option<&'a VarTypes>,
+    local: VarTypes,
+}
+
+impl<'a> VarScope<'a> {
+    fn new(base: Option<&'a VarTypes>) -> Self {
+        Self {
+            base,
+            local: VarTypes::new(),
+        }
+    }
+
+    #[inline]
+    fn get(&self, name: &str) -> Option<&Option<String>> {
+        self.local
+            .get(name)
+            .or_else(|| self.base.and_then(|b| b.get(name)))
+    }
+
+    #[inline]
+    fn insert(&mut self, name: String, ty: Option<String>) {
+        self.local.insert(name, ty);
+    }
+
+    /// Records `name` as declared with an unknown type, without overwriting a
+    /// type already known for the same name elsewhere in scope.
+    #[inline]
+    fn declare_untyped(&mut self, name: &str) {
+        if !self.local.contains_key(name) && !self.base.is_some_and(|b| b.contains_key(name)) {
+            self.local.insert(name.to_string(), None);
+        }
+    }
+}
+
+/// Cached member types, type name, and method overloads for one enclosing type
+/// declaration, populated lazily at most once per type.
+struct OwnerScope<'tree> {
+    owner: TsNode<'tree>,
+    loaded: bool,
+    self_type: Option<String>,
+    member_types: VarTypes,
+    overloads: super::csharp_overloads::Overloads,
+}
+
+impl<'tree> OwnerScope<'tree> {
+    fn new(owner: TsNode<'tree>) -> Self {
+        Self {
+            owner,
+            loaded: false,
+            self_type: None,
+            member_types: VarTypes::new(),
+            overloads: HashMap::new(),
+        }
+    }
+
+    fn ensure_loaded(&mut self, state: &ExtractionState) {
+        if self.loaded {
+            return;
+        }
+        self.loaded = true;
+        self.self_type = self
+            .owner
+            .child_by_field_name("name")
+            .map(|n| state.node_text(n));
+        let mut scope = VarScope::new(None);
+        CSharpExtractor::collect_member_types(state, self.owner, &mut scope);
+        self.member_types = scope.local;
+        self.overloads = super::csharp_overloads::collect(state, Some(self.owner));
+    }
+}
+
+/// An identifier as a variable name without allocating: C#'s verbatim prefix
+/// is not part of the name, so `@class` and `class` are the same variable.
+#[inline]
+fn var_name_str<'a>(state: &'a ExtractionState, ident: TsNode<'_>) -> &'a str {
+    let text = CSharpExtractor::node_str(state, ident);
+    text.strip_prefix('@').unwrap_or(text)
+}
+
+/// An identifier as an owned variable name: C#'s verbatim prefix is not part
+/// of the name, so `@class` and `class` are the same variable.
+#[inline]
+fn var_name(state: &ExtractionState, ident: TsNode<'_>) -> String {
+    var_name_str(state, ident).to_string()
+}
+
+/// Marks a type-expression root that is a bare identifier the extractor could
+/// not type (#670); see [`crate::resolution::CSHARP_SIMPLE_NAME_ROOT`].
+const SIMPLE_NAME_ROOT: &str = crate::resolution::CSHARP_SIMPLE_NAME_ROOT;
+
+/// Steps beyond which a receiver chain is not worth typing.
+const MAX_TYPE_STEPS: usize = 8;
+
+/// Typed-receiver calls (#642).
+///
+/// For `recv.Method(...)` whose receiver has a static type the extractor can
+/// see, a `Type[::step]*::Method` Calls ref is recorded at the same position as
+/// the `recv.Method` ref. The resolver evaluates it against the indexed
+/// classes; when it resolves, the receiver-qualified sibling is dropped, and
+/// when the evidence runs out (an unindexed type, an extension method) the
+/// sibling decides as before.
+///
+/// Receiver types come from the enclosing type's fields, properties and
+/// primary-constructor parameters, the method's parameters, and its locals:
+/// declared types, and for `var` the initializer's type (`new T()`, casts,
+/// `as`, and a call or member read whose declared type the resolver looks up).
+/// Any other identifier receiver is left for the resolver to look up as an
+/// inherited member or a class name (#670).
+impl CSharpExtractor {
+    fn extract_callable_body<'tree>(
+        state: &mut ExtractionState,
+        decl: TsNode<'tree>,
+        body: TsNode<'tree>,
+        fn_node_id: &str,
+        owner_scope: Option<&OwnerScope<'tree>>,
+    ) {
+        let refs_start = state.unresolved_refs.len();
+        let owner = owner_scope.map(|s| s.owner);
+        let self_type = owner_scope.and_then(|s| s.self_type.as_deref());
+        let mut vars = VarScope::new(owner_scope.map(|s| &s.member_types));
+        if decl.kind() == "local_function_statement" {
+            Self::collect_captured_types(state, decl, owner, self_type, &mut vars);
+        }
+        if let Some(params) = decl.child_by_field_name("parameters") {
+            Self::collect_parameter_types(state, params, &mut vars);
+        }
+        let has_typed_candidate = Self::extract_call_sites_and_locals(
+            state,
+            body,
+            fn_node_id,
+            self_type,
+            owner_scope,
+            &mut vars,
+        );
+        if has_typed_candidate {
+            let empty_overloads = HashMap::new();
+            let overloads = owner_scope.map_or(&empty_overloads, |s| &s.overloads);
+            let mut picked = Vec::new();
+            Self::emit_typed_calls(
+                state,
+                body,
+                fn_node_id,
+                self_type,
+                &vars,
+                overloads,
+                &mut picked,
+            );
+            Self::drop_overload_ties(state, refs_start, fn_node_id, self_type, &picked);
+        }
+    }
+
+    fn extract_member_expr_calls<'tree>(
+        state: &mut ExtractionState,
+        decl: TsNode<'tree>,
+        body: TsNode<'tree>,
+        member_id: &str,
+        owner_scope: Option<&OwnerScope<'tree>>,
+    ) {
+        let refs_start = state.unresolved_refs.len();
+        let self_type = owner_scope.and_then(|s| s.self_type.as_deref());
+        let mut vars = VarScope::new(owner_scope.map(|s| &s.member_types));
+        if let Some(params) = decl.child_by_field_name("parameters") {
+            Self::collect_parameter_types(state, params, &mut vars);
+        }
+        let has_typed_candidate = Self::scan_call_site_root_and_locals(
+            state,
+            body,
+            member_id,
+            self_type,
+            owner_scope,
+            &mut vars,
+        );
+        if has_typed_candidate {
+            let empty_overloads = HashMap::new();
+            let overloads = owner_scope.map_or(&empty_overloads, |s| &s.overloads);
+            let mut picked = Vec::new();
+            Self::emit_typed_calls(
+                state,
+                body,
+                member_id,
+                self_type,
+                &vars,
+                overloads,
+                &mut picked,
+            );
+            Self::drop_overload_ties(state, refs_start, member_id, self_type, &picked);
+        }
+    }
+
+    /// Scan `node` itself as a call site, then fuse call-site extraction and
+    /// local-type collection across its descendants (matching
+    /// `scan_call_site` followed by `collect_local_types` on `node`'s children).
+    fn scan_call_site_root_and_locals<'tree>(
+        state: &mut ExtractionState,
+        node: TsNode<'tree>,
+        fn_node_id: &str,
+        self_type: Option<&str>,
+        owner_scope: Option<&OwnerScope<'tree>>,
+        vars: &mut VarScope<'_>,
+    ) -> bool {
+        match node.kind() {
+            "invocation_expression" => {
+                let callee_name = Self::extract_invocation_name(state, node);
+                state.unresolved_refs.push(UnresolvedRef {
+                    from_node_id: fn_node_id.to_string(),
+                    reference_name: callee_name,
+                    reference_kind: EdgeKind::Calls,
+                    line: node.start_position().row as u32,
+                    column: node.start_position().column as u32,
+                    file_path: state.file_path.clone(),
+                });
+                Self::extract_call_sites_and_locals(
+                    state,
+                    node,
+                    fn_node_id,
+                    self_type,
+                    owner_scope,
+                    vars,
+                );
+                true
+            }
+            "object_creation_expression" => {
+                let type_name = Self::extract_object_creation_type(state, node);
+                state.unresolved_refs.push(UnresolvedRef {
+                    from_node_id: fn_node_id.to_string(),
+                    reference_name: format!("new {type_name}"),
+                    reference_kind: EdgeKind::Calls,
+                    line: node.start_position().row as u32,
+                    column: node.start_position().column as u32,
+                    file_path: state.file_path.clone(),
+                });
+                Self::extract_call_sites_and_locals(
+                    state,
+                    node,
+                    fn_node_id,
+                    self_type,
+                    owner_scope,
+                    vars,
+                )
+            }
+            "local_function_statement" => {
+                Self::visit_local_function(state, node, owner_scope);
+                false
+            }
+            "method_declaration" | "constructor_declaration" | "class_declaration" => false,
+            _ => Self::extract_call_sites_and_locals(
+                state,
+                node,
+                fn_node_id,
+                self_type,
+                owner_scope,
+                vars,
+            ),
+        }
+    }
+
+    /// Single-pass fused walk over `node`'s descendants performing both
+    /// `extract_call_sites` and `collect_local_types` in exact DFS order.
+    /// Returns whether any descendant is an `invocation_expression` or
+    /// `member_access_expression` (so callers can skip `emit_typed_calls` when
+    /// none exists).
+    fn extract_call_sites_and_locals<'tree>(
+        state: &mut ExtractionState,
+        node: TsNode<'tree>,
+        fn_node_id: &str,
+        self_type: Option<&str>,
+        owner_scope: Option<&OwnerScope<'tree>>,
+        vars: &mut VarScope<'_>,
+    ) -> bool {
+        let mut has_typed_candidate = false;
+        let mut cursor = node.walk();
+        if cursor.goto_first_child() {
+            loop {
+                let child = cursor.node();
+                let kind = child.kind();
+                match kind {
+                    "invocation_expression" => {
+                        has_typed_candidate = true;
+                        let callee_name = Self::extract_invocation_name(state, child);
+                        state.unresolved_refs.push(UnresolvedRef {
+                            from_node_id: fn_node_id.to_string(),
+                            reference_name: callee_name,
+                            reference_kind: EdgeKind::Calls,
+                            line: child.start_position().row as u32,
+                            column: child.start_position().column as u32,
+                            file_path: state.file_path.clone(),
+                        });
+                    }
+                    "object_creation_expression" => {
+                        let type_name = Self::extract_object_creation_type(state, child);
+                        state.unresolved_refs.push(UnresolvedRef {
+                            from_node_id: fn_node_id.to_string(),
+                            reference_name: format!("new {type_name}"),
+                            reference_kind: EdgeKind::Calls,
+                            line: child.start_position().row as u32,
+                            column: child.start_position().column as u32,
+                            file_path: state.file_path.clone(),
+                        });
+                    }
+                    "member_access_expression" => {
+                        has_typed_candidate = true;
+                    }
+                    "variable_declaration" => {
+                        Self::collect_declaration(state, child, self_type, vars);
+                    }
+                    "foreach_statement" => {
+                        if let Some(left) = child.child_by_field_name("left") {
+                            if left.kind() == "identifier" {
+                                let ty = child
+                                    .child_by_field_name("type")
+                                    .and_then(|t| Self::declared_type(state, t));
+                                vars.insert(var_name(state, left), ty);
+                            } else {
+                                Self::declare_designations(state, left, vars);
+                            }
+                        }
+                    }
+                    "lambda_expression" => match child.child_by_field_name("parameters") {
+                        Some(p) if p.kind() == "parameter_list" => {
+                            Self::collect_scoped_parameters(state, p, vars);
+                        }
+                        Some(p) => vars.declare_untyped(var_name_str(state, p)),
+                        None => {}
+                    },
+                    "anonymous_method_expression" => {
+                        if let Some(p) = child.child_by_field_name("parameters") {
+                            Self::collect_scoped_parameters(state, p, vars);
+                        }
+                    }
+                    "catch_declaration"
+                    | "declaration_expression"
+                    | "declaration_pattern"
+                    | "recursive_pattern"
+                    | "from_clause" => {
+                        if let Some(name) = child.child_by_field_name("name") {
+                            match child
+                                .child_by_field_name("type")
+                                .and_then(|t| Self::declared_type(state, t))
+                            {
+                                Some(t) => {
+                                    vars.insert(var_name(state, name), Some(t));
+                                }
+                                None => vars.declare_untyped(var_name_str(state, name)),
+                            }
+                        }
+                    }
+                    "var_pattern"
+                    | "parenthesized_variable_designation"
+                    | "let_clause"
+                    | "join_clause"
+                    | "join_into_clause" => Self::declare_designations(state, child, vars),
+                    "local_function_statement" => {
+                        Self::visit_local_function(state, child, owner_scope);
+                        if !cursor.goto_next_sibling() {
+                            break;
+                        }
+                        continue;
+                    }
+                    "method_declaration" | "constructor_declaration" | "class_declaration" => {
+                        if !cursor.goto_next_sibling() {
+                            break;
+                        }
+                        continue;
+                    }
+                    _ => {}
+                }
+                if Self::extract_call_sites_and_locals(
+                    state,
+                    child,
+                    fn_node_id,
+                    self_type,
+                    owner_scope,
+                    vars,
+                ) {
+                    has_typed_candidate = true;
+                }
+                if !cursor.goto_next_sibling() {
+                    break;
+                }
+            }
+        }
+        has_typed_candidate
+    }
+
+    /// Collect parameters and block locals along the path to a local function.
+    fn collect_captured_types(
+        state: &ExtractionState,
+        decl: TsNode<'_>,
+        owner: Option<TsNode<'_>>,
+        self_type: Option<&str>,
+        vars: &mut VarScope<'_>,
+    ) {
+        let scopes: Vec<_> = std::iter::successors(decl.parent(), TsNode::parent)
+            .take_while(|node| Some(*node) != owner)
+            .collect();
+        for scope in scopes.into_iter().rev() {
+            if let Some(params) = scope.child_by_field_name("parameters") {
+                if params.kind() == "parameter_list" {
+                    Self::collect_scoped_parameters(state, params, vars);
+                } else if scope.kind() == "lambda_expression" {
+                    vars.declare_untyped(var_name_str(state, params));
+                }
+            }
+            if scope.kind() == "block" {
+                let mut cursor = scope.walk();
+                for statement in scope.named_children(&mut cursor) {
+                    if statement.kind() != "local_declaration_statement" {
+                        continue;
+                    }
+                    let mut cursor = statement.walk();
+                    let declaration = statement
+                        .named_children(&mut cursor)
+                        .find(|child| child.kind() == "variable_declaration");
+                    if let Some(var) = declaration {
+                        Self::collect_declaration(state, var, self_type, vars);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Removes the name refs of calls whose overload the extractor picked
+    /// (#1310): the bare `Run`, `this.Run` and typed `Type::Run` refs at the
+    /// call's position would only reach the resolver as a tie.
+    /// Only inspects `state.unresolved_refs[refs_start..]`, preserving order.
+    fn drop_overload_ties(
+        state: &mut ExtractionState,
+        refs_start: usize,
+        fn_node_id: &str,
+        self_type: Option<&str>,
+        picked: &[(u32, u32, String)],
+    ) {
+        if picked.is_empty() {
+            return;
+        }
+        let len = state.unresolved_refs.len();
+        let mut write = refs_start;
+        for read in refs_start..len {
+            let drop_it = {
+                let r = &state.unresolved_refs[read];
+                r.reference_kind == EdgeKind::Calls
+                    && r.from_node_id == fn_node_id
+                    && picked.iter().any(|(line, column, name)| {
+                        r.line == *line
+                            && r.column == *column
+                            && (r.reference_name == *name
+                                || r.reference_name.strip_prefix("this.") == Some(name.as_str())
+                                || self_type.is_some_and(|ty| {
+                                    r.reference_name
+                                        .strip_prefix(ty)
+                                        .and_then(|rest| rest.strip_prefix("::"))
+                                        == Some(name.as_str())
+                                }))
+                    })
+            };
+            if !drop_it {
+                if write != read {
+                    state.unresolved_refs.swap(write, read);
+                }
+                write += 1;
+            }
+        }
+        state.unresolved_refs.truncate(write);
+    }
+
+    /// The declared type of a `type` node, as a bare class name.
+    fn declared_type(state: &ExtractionState, ty: TsNode<'_>) -> Option<String> {
+        if ty.kind() == "implicit_type" {
+            return None;
+        }
+        crate::resolution::csharp_type_name(Self::node_str(state, ty)).map(str::to_string)
+    }
+
+    /// Fields, properties and primary-constructor parameters of `owner`.
+    fn collect_member_types(state: &ExtractionState, owner: TsNode<'_>, vars: &mut VarScope<'_>) {
+        let mut cursor = owner.walk();
+        for child in owner.children(&mut cursor) {
+            if child.kind() == "parameter_list" {
+                Self::collect_parameter_types(state, child, vars);
+            }
+        }
+        let Some(body) = owner.child_by_field_name("body") else {
+            return;
+        };
+        let mut cursor = body.walk();
+        for member in body.children(&mut cursor) {
+            match member.kind() {
+                "field_declaration" => {
+                    let mut inner = member.walk();
+                    for decl in member.children(&mut inner) {
+                        if decl.kind() == "variable_declaration" {
+                            Self::collect_declaration(state, decl, None, vars);
+                        }
+                    }
+                }
+                "property_declaration" => {
+                    if let (Some(ty), Some(name)) = (
+                        member.child_by_field_name("type"),
+                        member.child_by_field_name("name"),
+                    ) {
+                        vars.insert(var_name(state, name), Self::declared_type(state, ty));
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn collect_parameter_types(
+        state: &ExtractionState,
+        params: TsNode<'_>,
+        vars: &mut VarScope<'_>,
+    ) {
+        let mut cursor = params.walk();
+        for p in params.children(&mut cursor) {
+            if p.kind() != "parameter" {
+                continue;
+            }
+            if let Some(name) = p.child_by_field_name("name") {
+                let ty = p
+                    .child_by_field_name("type")
+                    .and_then(|t| Self::declared_type(state, t));
+                vars.insert(var_name(state, name), ty);
+            }
+        }
+    }
+
+    /// One `variable_declaration`: the declared type, or for `var` each
+    /// declarator's initializer type.
+    fn collect_declaration(
+        state: &ExtractionState,
+        decl: TsNode<'_>,
+        self_type: Option<&str>,
+        vars: &mut VarScope<'_>,
+    ) {
+        let declared = decl
+            .child_by_field_name("type")
+            .and_then(|t| Self::declared_type(state, t));
+        let mut cursor = decl.walk();
+        for d in decl.children(&mut cursor) {
+            if d.kind() != "variable_declarator" {
+                continue;
+            }
+            let Some(name) = d.child_by_field_name("name") else {
+                continue;
+            };
+            let ty = declared.clone().or_else(|| {
+                let mut c = d.walk();
+                let init = d
+                    .named_children(&mut c)
+                    .filter(|n| n.id() != name.id())
+                    .last()?;
+                Self::expr_type(state, init, self_type, vars)
+            });
+            vars.insert(var_name(state, name), ty);
+        }
+    }
+
+    /// Parameters of a lambda, anonymous method or local function: a typed one
+    /// is recorded, an implicit one only hides a same-named member.
+    fn collect_scoped_parameters(
+        state: &ExtractionState,
+        params: TsNode<'_>,
+        vars: &mut VarScope<'_>,
+    ) {
+        let mut cursor = params.walk();
+        for p in params.children(&mut cursor) {
+            if p.kind() != "parameter" {
+                continue;
+            }
+            let Some(name) = p.child_by_field_name("name") else {
+                continue;
+            };
+            match p
+                .child_by_field_name("type")
+                .and_then(|t| Self::declared_type(state, t))
+            {
+                Some(t) => {
+                    vars.insert(var_name(state, name), Some(t));
+                }
+                None => vars.declare_untyped(var_name_str(state, name)),
+            }
+        }
+    }
+
+    /// Every identifier directly under a designation or clause, and under
+    /// its nested designations and tuple patterns, as an untyped variable.
+    fn declare_designations(state: &ExtractionState, node: TsNode<'_>, vars: &mut VarScope<'_>) {
+        let mut cursor = node.walk();
+        for c in node.children(&mut cursor) {
+            match c.kind() {
+                "identifier" => vars.declare_untyped(var_name_str(state, c)),
+                "parenthesized_variable_designation" | "tuple_pattern" => {
+                    Self::declare_designations(state, c, vars);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// The method name of a member access or generic call, without type
+    /// arguments.
+    fn simple_member_name_str<'a>(state: &'a ExtractionState, name: TsNode<'_>) -> &'a str {
+        if name.kind() == "generic_name" {
+            let mut cursor = name.walk();
+            let id = name
+                .named_children(&mut cursor)
+                .find(|c| c.kind() == "identifier");
+            if let Some(id) = id {
+                return Self::node_str(state, id);
+            }
+        }
+        Self::node_str(state, name)
+    }
+
+    /// The static type expression of a value expression, when it can be told.
+    fn expr_type(
+        state: &ExtractionState,
+        expr: TsNode<'_>,
+        self_type: Option<&str>,
+        vars: &VarScope<'_>,
+    ) -> Option<String> {
+        let ty = match expr.kind() {
+            "object_creation_expression" | "cast_expression" => {
+                Self::declared_type(state, expr.child_by_field_name("type")?)?
+            }
+            "as_expression" => Self::declared_type(state, expr.child_by_field_name("right")?)?,
+            "parenthesized_expression" => {
+                let mut c = expr.walk();
+                let inner = expr.named_children(&mut c).next()?;
+                Self::expr_type(state, inner, self_type, vars)?
+            }
+            "await_expression" => {
+                let mut c = expr.walk();
+                let inner = expr.named_children(&mut c).next()?;
+                if inner.kind() != "invocation_expression" {
+                    return None;
+                }
+                Self::invocation_type(state, inner, self_type, vars, true)?
+            }
+            "invocation_expression" => Self::invocation_type(state, expr, self_type, vars, false)?,
+            "identifier" => vars.get(var_name_str(state, expr))?.clone()?,
+            "this" => self_type?.to_string(),
+            "member_access_expression" => {
+                let recv = expr.child_by_field_name("expression")?;
+                let name = expr.child_by_field_name("name")?;
+                let recv_ty = Self::receiver_type(state, recv, self_type, vars)?;
+                format!("{recv_ty}::{}", Self::node_str(state, name))
+            }
+            _ => return None,
+        };
+        (ty.matches("::").count() <= MAX_TYPE_STEPS).then_some(ty)
+    }
+
+    /// The return type expression of a call: `Recv::Method()`, or
+    /// `Recv::await Method()` when the call is awaited.
+    fn invocation_type(
+        state: &ExtractionState,
+        call: TsNode<'_>,
+        self_type: Option<&str>,
+        vars: &VarScope<'_>,
+        awaited: bool,
+    ) -> Option<String> {
+        let func = call.child_by_field_name("function")?;
+        let (recv_ty, name) = match func.kind() {
+            "member_access_expression" => {
+                let recv = func.child_by_field_name("expression")?;
+                let name = func.child_by_field_name("name")?;
+                (
+                    Self::receiver_type(state, recv, self_type, vars)?,
+                    Self::simple_member_name_str(state, name),
+                )
+            }
+            "identifier" | "generic_name" => (
+                self_type?.to_string(),
+                Self::simple_member_name_str(state, func),
+            ),
+            _ => return None,
+        };
+        let await_prefix = if awaited { "await " } else { "" };
+        Some(format!("{recv_ty}::{await_prefix}{name}()"))
+    }
+
+    /// The static type expression of a call receiver. An identifier that is
+    /// no known variable becomes a simple-name root `@Name`: the resolver
+    /// reads it as a field or property the enclosing type inherits, which may
+    /// be declared in another file (#670), and failing that as a class name,
+    /// for a static call (`Factory.Create()`).
+    fn receiver_type(
+        state: &ExtractionState,
+        recv: TsNode<'_>,
+        self_type: Option<&str>,
+        vars: &VarScope<'_>,
+    ) -> Option<String> {
+        match recv.kind() {
+            "identifier" => {
+                let name = var_name_str(state, recv);
+                if let Some(ty) = vars.get(name) {
+                    // A variable in scope, typed or not, hides any inherited
+                    // member of the same name (#670).
+                    return ty.clone();
+                }
+                Some(format!("{SIMPLE_NAME_ROOT}{name}"))
+            }
+            "generic_name" => Self::declared_type(state, recv),
+            _ => Self::expr_type(state, recv, self_type, vars),
+        }
+    }
+
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "recursive walker threading the per-body lookup tables"
+    )]
+    fn emit_typed_calls(
+        state: &mut ExtractionState,
+        node: TsNode<'_>,
+        fn_node_id: &str,
+        self_type: Option<&str>,
+        vars: &VarScope<'_>,
+        overloads: &super::csharp_overloads::Overloads,
+        picked: &mut Vec<(u32, u32, String)>,
+    ) {
+        let invoked_func_id = (node.kind() == "invocation_expression")
+            .then(|| node.child_by_field_name("function").map(|f| f.id()))
+            .flatten();
+        let mut cursor = node.walk();
+        for child in node.children(&mut cursor) {
+            match child.kind() {
+                "method_declaration"
+                | "constructor_declaration"
+                | "class_declaration"
+                | "local_function_statement" => continue,
+                "invocation_expression" => {
+                    if !overloads.is_empty() {
+                        let var_type = |name: &str| vars.get(name).cloned().flatten();
+                        if let Some(target) = super::csharp_overloads::resolve_call(
+                            state, child, overloads, &var_type,
+                        ) {
+                            let line = child.start_position().row as u32;
+                            let column = child.start_position().column as u32;
+                            let name = child
+                                .child_by_field_name("function")
+                                .map(|f| match f.child_by_field_name("name") {
+                                    Some(n) => state.node_text(n),
+                                    None => state.node_text(f),
+                                })
+                                .unwrap_or_default();
+                            state.edges.push(Edge {
+                                source: fn_node_id.to_string(),
+                                target,
+                                kind: EdgeKind::Calls,
+                                line: Some(line),
+                                resolved_by: None,
+                            });
+                            picked.push((line, column, name));
+                            Self::emit_typed_calls(
+                                state, child, fn_node_id, self_type, vars, overloads, picked,
+                            );
+                            continue;
+                        }
+                    }
+                    let typed = child
+                        .child_by_field_name("function")
+                        .filter(|f| f.kind() == "member_access_expression")
+                        .and_then(|f| {
+                            let recv = f.child_by_field_name("expression")?;
+                            let name = f.child_by_field_name("name")?;
+                            let ty = Self::receiver_type(state, recv, self_type, vars)?;
+                            Some(format!(
+                                "{ty}::{}",
+                                Self::simple_member_name_str(state, name)
+                            ))
+                        });
+                    if let Some(reference_name) = typed {
+                        state.unresolved_refs.push(UnresolvedRef {
+                            from_node_id: fn_node_id.to_string(),
+                            reference_name,
+                            reference_kind: EdgeKind::Calls,
+                            line: child.start_position().row as u32,
+                            column: child.start_position().column as u32,
+                            file_path: state.file_path.clone(),
+                        });
+                    }
+                }
+                // A member read through a typed receiver (`h.Label`), recorded
+                // as `Type::Member` with `Uses` (#637). The resolver binds it to
+                // a field or property of that type only, never by name alone,
+                // so `x.Count` cannot link to an unrelated `Count`. The callee
+                // of an invocation is a call, recorded above, not a read.
+                "member_access_expression" if invoked_func_id != Some(child.id()) => {
+                    let read = (|| {
+                        let recv = child.child_by_field_name("expression")?;
+                        let name = child.child_by_field_name("name")?;
+                        if name.kind() != "identifier" {
+                            return None;
+                        }
+                        let ty = Self::receiver_type(state, recv, self_type, vars)?;
+                        Some(format!("{ty}::{}", Self::node_str(state, name)))
+                    })();
+                    if let Some(reference_name) = read {
+                        state.unresolved_refs.push(UnresolvedRef {
+                            from_node_id: fn_node_id.to_string(),
+                            reference_name,
+                            reference_kind: EdgeKind::Uses,
+                            line: child.start_position().row as u32,
+                            column: child.start_position().column as u32,
+                            file_path: state.file_path.clone(),
+                        });
+                    }
+                }
+                _ => {}
+            }
+            Self::emit_typed_calls(state, child, fn_node_id, self_type, vars, overloads, picked);
+        }
+    }
+}
+
+impl crate::extraction::LanguageExtractor for CSharpExtractor {
+    fn extensions(&self) -> &[&str] {
+        &["cs"]
+    }
+
+    fn language_name(&self) -> &'static str {
+        "C#"
+    }
+
+    fn extract(&self, file_path: &str, source: &str) -> ExtractionResult {
+        CSharpExtractor::extract_csharp(file_path, source)
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reused_parser_recovers_after_syntax_error() {
+        let broken = "namespace Broken { public class BrokenClass { public void Broken( { return 1 + ; } } }";
+        let _ = CSharpExtractor::extract_csharp("Broken.cs", broken);
+
+        let clean = "namespace Clean { public class Worker { public int Run() { return 42; } } }";
+        let result = CSharpExtractor::extract_csharp("Clean.cs", clean);
+        assert!(
+            result.errors.is_empty(),
+            "expected no errors after recovery, got: {:?}",
+            result.errors
+        );
+        assert!(result.nodes.iter().any(|n| n.name == "Worker"));
+        assert!(result.nodes.iter().any(|n| n.name == "Run"));
+    }
+
+    #[test]
+    fn expression_bodied_property_resolves_bare_overload_and_drops_tie() {
+        let src = r#"
+public class Example {
+    public int Overloaded(int x) { return x; }
+    public int Overloaded(string s) { return s.Length; }
+    public int Prop => Overloaded(1);
+}
+"#;
+        let result = CSharpExtractor::extract_csharp("Example.cs", src);
+        let prop = result
+            .nodes
+            .iter()
+            .find(|n| n.name == "Prop")
+            .expect("Prop node");
+        let int_overload = result
+            .nodes
+            .iter()
+            .find(|n| {
+                n.name == "Overloaded"
+                    && n.signature.as_deref().is_some_and(|s| s.contains("int x"))
+            })
+            .expect("Overloaded(int) node");
+        let str_overload = result
+            .nodes
+            .iter()
+            .find(|n| {
+                n.name == "Overloaded"
+                    && n.signature
+                        .as_deref()
+                        .is_some_and(|s| s.contains("string s"))
+            })
+            .expect("Overloaded(string) node");
+
+        assert!(
+            result.edges.iter().any(|e| e.source == prop.id
+                && e.target == int_overload.id
+                && e.kind == EdgeKind::Calls),
+            "expected Calls edge from Prop to Overloaded(int), got edges: {:?}",
+            result.edges
+        );
+        assert!(
+            !result.edges.iter().any(|e| e.source == prop.id
+                && e.target == str_overload.id
+                && e.kind == EdgeKind::Calls),
+            "unexpected Calls edge from Prop to Overloaded(string): {:?}",
+            result.edges
+        );
+        assert!(
+            !result
+                .unresolved_refs
+                .iter()
+                .any(|r| r.from_node_id == prop.id && r.reference_name == "Overloaded"),
+            "expected bare Overloaded tie ref to be dropped, got: {:?}",
+            result.unresolved_refs
+        );
+    }
+}

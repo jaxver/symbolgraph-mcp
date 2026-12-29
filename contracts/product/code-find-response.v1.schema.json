@@ -1,0 +1,106 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://symbolgraph-mcp.local/schemas/product/code-find-response/v1",
+  "title": "Harness code_find response",
+  "description": "Versioned code_find response using the common bounded query envelope.",
+  "type": "object",
+  "additionalProperties": false,
+  "oneOf": [
+    {
+      "required": [
+        "schema_version", "query_id", "index", "results", "result_count",
+        "omitted_count", "truncated", "truncation_reason", "timing", "warnings",
+        "unsupported_semantics"
+      ]
+    },
+    { "required": ["schema_version", "error"] }
+  ],
+  "properties": {
+    "schema_version": { "const": 1 },
+    "query_id": { "$ref": "./query-response.v1.schema.json#/$defs/id" },
+    "index": { "$ref": "./query-response.v1.schema.json#/$defs/index_identity" },
+    "results": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/code_find_result" }
+    },
+    "result_count": { "type": "integer", "minimum": 0 },
+    "omitted_count": { "type": "integer", "minimum": 0 },
+    "truncated": { "type": "boolean" },
+    "truncation_reason": {
+      "type": ["string", "null"],
+      "enum": [
+        null,
+        "result_limit",
+        "response_bytes",
+        "context_budget",
+        "timeout",
+        "cancellation"
+      ]
+    },
+    "timing": { "$ref": "./query-response.v1.schema.json#/$defs/timing" },
+    "warnings": {
+      "type": "array",
+      "items": { "type": "string" }
+    },
+    "unsupported_semantics": {
+      "type": "array",
+      "items": { "type": "string" }
+    },
+    "error": { "$ref": "./query-response.v1.schema.json#/$defs/error" }
+  },
+  "$defs": {
+    "code_find_result": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "symbol_id",
+        "name",
+        "qualified_name",
+        "signature",
+        "kind",
+        "path",
+        "span",
+        "language",
+        "match_reason",
+        "score_components"
+      ],
+      "properties": {
+        "symbol_id": { "$ref": "./query-response.v1.schema.json#/$defs/id" },
+        "name": { "type": "string", "minLength": 1 },
+        "qualified_name": { "type": "string", "minLength": 1 },
+        "signature": { "type": ["string", "null"] },
+        "kind": { "type": "string", "minLength": 1 },
+        "path": {
+          "type": "string",
+          "minLength": 1,
+          "pattern": "^(?![A-Za-z]:)(?![\\\\/])"
+        },
+        "span": { "$ref": "#/$defs/source_span" },
+        "language": { "const": "csharp" },
+        "match_reason": { "type": "string", "minLength": 1 },
+        "score_components": { "$ref": "#/$defs/score_components" }
+      }
+    },
+    "source_span": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["start_line", "start_column", "end_line", "end_column"],
+      "properties": {
+        "start_line": { "type": "integer", "minimum": 1 },
+        "start_column": { "type": "integer", "minimum": 1 },
+        "end_line": { "type": "integer", "minimum": 1 },
+        "end_column": { "type": "integer", "minimum": 1 }
+      }
+    },
+    "score_components": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["exact_name", "qualified_name_suffix", "text_contains"],
+      "properties": {
+        "exact_name": { "type": "integer", "minimum": 0 },
+        "qualified_name_suffix": { "type": "integer", "minimum": 0 },
+        "text_contains": { "type": "integer", "minimum": 0 }
+      }
+    }
+  }
+}

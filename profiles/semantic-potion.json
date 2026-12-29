@@ -1,0 +1,14 @@
+{
+  "schema_version": 1,
+  "id": "semantic-potion",
+  "ranking": "legacy",
+  "semantic": {
+    "source": "potion",
+    "model_dir": "minishlab--potion-code-16M-v2/e9d2a44ca6a05ac6685f3b23709ea57eb7352d5b",
+    "quota": 10
+  },
+  "identifier_cue_tier": false,
+  "containment_dedup": false,
+  "dispatch_impact": false,
+  "description": "Opt-in: Potion Code static embeddings as an extra candidate source (quota 10). Not the default; see ADR 0016."
+}

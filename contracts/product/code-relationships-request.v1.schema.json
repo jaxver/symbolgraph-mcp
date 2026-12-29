@@ -1,0 +1,105 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://symbolgraph-mcp.local/schemas/product/code-relationships-request/v1",
+  "title": "Harness code_relationships request",
+  "description": "Versioned bounded request for direct incoming callers, interface implementations, compiler-resolved type references/constructions, or outgoing callees. Other relationship kinds and depths remain unsupported until implemented.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "kind"
+  ],
+  "properties": {
+    "schema_version": {
+      "description": "Request schema version; defaults to 1.",
+      "type": [
+        "integer",
+        "string"
+      ],
+      "enum": [
+        1,
+        "1"
+      ]
+    },
+    "repository": {
+      "description": "Optional repository selector: a local checkout path or a stable repository identity with an optional generation. The configured server default is used when omitted.",
+      "oneOf": [
+        {
+          "type": "string",
+          "minLength": 1
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "id"
+          ],
+          "properties": {
+            "id": {
+              "$ref": "./query-response.v1.schema.json#/$defs/id"
+            },
+            "generation": {
+              "$ref": "./query-response.v1.schema.json#/$defs/id"
+            }
+          }
+        }
+      ]
+    },
+    "repo": {
+      "description": "CLI spelling for repository; adapters normalize it to repository.",
+      "type": "string",
+      "minLength": 1
+    },
+    "symbol": {
+      "description": "Exact qualified name as returned by code_find; preserve its spelling and casing exactly. Do not query an unresolved or invented symbol. Required unless symbol_id is provided.",
+      "type": "string",
+      "minLength": 1
+    },
+    "kind": {
+      "description": "Relationship kind: callers (incoming) - who calls the symbol; callees (outgoing) - what it calls; implementations (incoming) - interface implementors; references (incoming) - type/construction usage. For construction or type-usage evidence, references targets the qualified class type, never its constructor.",
+      "enum": [
+        "callers",
+        "callees",
+        "implementations",
+        "references"
+      ]
+    },
+    "direction": {
+      "description": "Optional; inferred from kind (outgoing for callees; incoming for callers, implementations, and references).",
+      "enum": [
+        "incoming",
+        "outgoing"
+      ]
+    },
+    "depth": {
+      "description": "Hop depth: 1 or 2. Optional; defaults to 1. Depth 2 expands one further hop and is more expensive.",
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 2,
+      "default": 1
+    },
+    "limit": {
+      "description": "Maximum number of results for this call. Optional; defaults to 20.",
+      "type": "integer",
+      "minimum": 1,
+      "default": 20
+    },
+    "max_bytes": {
+      "description": "Response byte ceiling for this call. Optional; defaults to 16384.",
+      "type": "integer",
+      "minimum": 1,
+      "default": 16384
+    },
+    "timeout_ms": {
+      "description": "Per-call deadline in milliseconds (1-120000). Optional; defaults to 30000.",
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 120000,
+      "default": 30000
+    },
+    "symbol_id": {
+      "description": "Exact-candidate selector from a prior code_find result (the result symbol_id). Pins the queried or anchored symbol to one node, bypassing name ambiguity.",
+      "type": "string",
+      "minLength": 1
+    }
+  }
+}

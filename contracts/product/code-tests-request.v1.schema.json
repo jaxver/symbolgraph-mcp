@@ -1,0 +1,52 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://symbolgraph-mcp.local/schemas/product/code-tests-request/v1",
+  "title": "Harness code_tests request",
+  "description": "Versioned bounded request for semantic test evidence.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "symbol"
+  ],
+  "properties": {
+    "schema_version": {
+      "description": "Request schema version; defaults to 1.",
+      "type": ["integer", "string"],
+      "enum": [1, "1"]
+    },
+    "repository": {
+      "description": "Optional repository selector: a local checkout path or a stable repository identity with an optional generation. The configured server default is used when omitted.",
+      "type": "string",
+      "minLength": 1
+    },
+    "repo": {
+      "description": "CLI spelling for repository; adapters normalize it to repository.",
+      "type": "string",
+      "minLength": 1
+    },
+    "symbol": {
+      "description": "Exact qualified symbol whose tests to find, as returned by code_find; preserve its spelling and casing exactly.",
+      "type": "string",
+      "minLength": 1
+    },
+    "limit": {
+      "description": "Maximum number of results for this call. Optional; defaults to 20.",
+      "type": "integer",
+      "minimum": 1,
+      "default": 20
+    },
+    "max_bytes": {
+      "description": "Response byte ceiling for this call. Optional; defaults to 16384.",
+      "type": "integer",
+      "minimum": 1,
+      "default": 16384
+    },
+    "timeout_ms": {
+      "description": "Per-call deadline in milliseconds (1-120000). Optional; defaults to 30000.",
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 120000,
+      "default": 30000
+    }
+  }
+}

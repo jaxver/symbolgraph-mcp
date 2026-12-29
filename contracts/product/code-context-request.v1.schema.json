@@ -1,0 +1,75 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://symbolgraph-mcp.local/schemas/product/code-context-request/v1",
+  "title": "Harness code_context request",
+  "description": "Versioned bounded request for task-shaped retrieval context. Compact detail is the default; callers may explicitly expand evidence when compact snippets are truncated or insufficient. A caller may supply repository or its CLI alias repo; an MCP server default is used when both are absent.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "question"
+  ],
+  "not": {
+    "required": [
+      "repository",
+      "repo"
+    ]
+  },
+  "properties": {
+    "schema_version": {
+      "description": "Request schema version; defaults to 1.",
+      "type": [
+        "integer",
+        "string"
+      ],
+      "enum": [
+        1,
+        "1"
+      ]
+    },
+    "repository": {
+      "description": "An optional local checkout path; the configured MCP default is used when omitted.",
+      "type": "string",
+      "minLength": 1
+    },
+    "repo": {
+      "type": "string",
+      "minLength": 1,
+      "description": "CLI spelling for repository; adapters normalize it to repository."
+    },
+    "question": {
+      "description": "Task-shaped question for evidence synthesis. Pass a question, never a bare symbol: use code_find for symbol lookup; code_context answers questions with bounded evidence.",
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 8192
+    },
+    "limit": {
+      "description": "Maximum number of results for this call. Optional; defaults adaptively by repository size (6/10/12).",
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 128,
+      "default": 10
+    },
+    "max_bytes": {
+      "description": "Response byte ceiling for this call. Optional; defaults adaptively by repository size (16384/24576/32768).",
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 1048576,
+      "default": 24576
+    },
+    "detail": {
+      "description": "Compact returns at most 40 lines/2 KiB per evidence snippet; expanded preserves the prior 120-line/8 KiB ceiling.",
+      "enum": [
+        "compact",
+        "expanded"
+      ],
+      "default": "compact"
+    },
+    "timeout_ms": {
+      "description": "Per-call deadline in milliseconds (1-120000). Optional; defaults to 30000.",
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 120000,
+      "default": 30000
+    }
+  }
+}

@@ -1,0 +1,38 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://symbolgraph-mcp.local/schemas/product/repo-status-response/v1",
+  "title": "Harness repository index status response",
+  "type": "object",
+  "additionalProperties": false,
+  "oneOf": [
+    {
+      "required": [
+        "schema_version", "repository_identity", "index", "ready", "stale",
+        "indexed_file_count", "extractor_versions", "unsupported_files"
+      ]
+    },
+    { "required": ["schema_version", "error"] }
+  ],
+  "properties": {
+    "schema_version": { "const": 1 },
+    "repository_identity": { "$ref": "./query-response.v1.schema.json#/$defs/id" },
+    "index": {
+      "oneOf": [
+        { "$ref": "./query-response.v1.schema.json#/$defs/index_identity" },
+        { "type": "null" }
+      ]
+    },
+    "ready": { "type": "boolean" },
+    "stale": { "type": "boolean" },
+    "indexed_file_count": { "type": "integer", "minimum": 0 },
+    "extractor_versions": {
+      "type": "array",
+      "items": { "type": "string", "minLength": 1 }
+    },
+    "unsupported_files": {
+      "type": "array",
+      "items": { "type": "string" }
+    },
+    "error": { "$ref": "./query-response.v1.schema.json#/$defs/error" }
+  }
+}

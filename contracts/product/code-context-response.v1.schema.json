@@ -1,0 +1,139 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://symbolgraph-mcp.local/schemas/product/code-context-response/v1",
+  "title": "Harness code_context response",
+  "description": "Versioned bounded response for task-shaped retrieval context. The plan records the bounded internal retrieval stages and evidence records the selected symbol/snippet facts.",
+  "type": "object",
+  "additionalProperties": false,
+  "oneOf": [
+    {
+      "required": [
+        "schema_version",
+        "query_id",
+        "index",
+        "plan",
+        "evidence",
+        "result_count",
+        "omitted_count",
+        "truncated",
+        "truncation_reason",
+        "timing",
+        "warnings",
+        "unsupported_semantics"
+      ]
+    },
+    {
+      "required": ["schema_version", "error"]
+    }
+  ],
+  "properties": {
+    "schema_version": {"const": 1},
+    "query_id": {
+      "$ref": "./query-response.v1.schema.json#/$defs/id"
+    },
+    "index": {
+      "$ref": "./query-response.v1.schema.json#/$defs/index_identity"
+    },
+    "plan": {
+      "type": "array",
+      "minItems": 0,
+      "maxItems": 32,
+      "items": {"$ref": "#/$defs/plan_step"}
+    },
+    "evidence": {
+      "type": "array",
+      "minItems": 0,
+      "maxItems": 128,
+      "items": {"$ref": "#/$defs/context_evidence"}
+    },
+    "result_count": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "omitted_count": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "truncated": {"type": "boolean"},
+    "truncation_reason": {
+      "type": ["string", "null"],
+      "enum": [
+        null,
+        "result_limit",
+        "response_bytes",
+        "context_budget",
+        "timeout",
+        "cancellation"
+      ]
+    },
+    "timing": {
+      "$ref": "./query-response.v1.schema.json#/$defs/timing"
+    },
+    "warnings": {
+      "type": "array",
+      "items": {"type": "string"}
+    },
+    "unsupported_semantics": {
+      "type": "array",
+      "items": {"type": "string"}
+    },
+    "error": {
+      "$ref": "./query-response.v1.schema.json#/$defs/error"
+    }
+  },
+  "$defs": {
+    "plan_step": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["operation", "reason"],
+      "properties": {
+        "stage": {"type": "string", "minLength": 1},
+        "operation": {"type": "string", "minLength": 1},
+        "reason": {"type": "string", "minLength": 1},
+        "candidate_count": {"type": "integer", "minimum": 0},
+        "selected_count": {"type": "integer", "minimum": 0},
+        "omitted_count": {"type": "integer", "minimum": 0}
+      }
+    },
+    "context_evidence": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["symbol", "reason", "snippet", "provenance"],
+      "properties": {
+        "symbol": {
+          "$ref": "./code-find-response.v1.schema.json#/$defs/code_find_result"
+        },
+        "reason": {"type": "string", "minLength": 1},
+        "snippet": {"$ref": "#/$defs/context_snippet"},
+        "provenance": {"$ref": "#/$defs/context_provenance"}
+      }
+    },
+    "context_snippet": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["start_line", "end_line", "text", "truncated"],
+      "properties": {
+        "start_line": {"type": "integer", "minimum": 1},
+        "end_line": {"type": "integer", "minimum": 1},
+        "text": {"type": "string", "maxLength": 8192},
+        "truncated": {"type": "boolean"}
+      }
+    },
+    "context_provenance": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["path", "span", "extractor"],
+      "properties": {
+        "path": {
+          "type": "string",
+          "minLength": 1,
+          "pattern": "^(?![A-Za-z]:)(?![\\\\/])(?!(?:\\.\\.[\\\\/]|\\.\\.$))"
+        },
+        "span": {
+          "$ref": "./code-find-response.v1.schema.json#/$defs/source_span"
+        },
+        "extractor": {"type": "string", "minLength": 1}
+      }
+    }
+  }
+}

@@ -1,0 +1,18 @@
+symbolgraph-mcp
+
+This project is a derivative of tokensave-core, https://github.com/tokensave-dev/tokensave-core
+(MIT, Copyright (c) 2025 Enzo Lombardi), extracted from TokenSave
+(https://github.com/aovestdipaperino/tokensave). The upstream source is vendored under
+vendor/tokensave/ at tag v0.1.9 (commit c06311a) with local modifications. Its licence is
+vendor/tokensave/LICENSE and must travel with any copy of that directory. docs/provenance.md
+lists the local modifications and omissions.
+
+Vendored inside tokensave-core, each under its own licence file:
+  - libSQL 0.10.0 (MIT): vendor/tokensave/vendor/libsql/LICENSE.md
+  - tree-sitter-actionscript (MIT, Copyright (c) 2021-2026 Jen-Chieh Shen): vendor/tokensave/vendor/tree-sitter-actionscript/LICENSE
+  - tree-sitter-gdscript (MIT, Copyright (c) 2016 Max Brunsfeld; upstream PrestonKnopp/tree-sitter-gdscript): vendor/tokensave/vendor/tree-sitter-gdscript/LICENSE
+
+Everything outside vendor/ is original work under the MIT licence in LICENSE.
+THIRD_PARTY_NOTICES.json lists the primary and direct dependencies; docs/dependency-licences.md
+lists the declared licence of every workspace package and the few that need their notices kept
+with binaries.

@@ -1,0 +1,90 @@
+{
+  "schema_version": 1,
+  "status": "primary-notices-recorded; declared-licence inventory in docs/dependency-licences.md",
+  "components": [
+    {
+      "name": "tokensave-core",
+      "version": "0.1.9",
+      "source_repository": "https://github.com/tokensave-dev/tokensave-core",
+      "source_commit": "c06311a",
+      "license": "MIT",
+      "license_file": "vendor/tokensave/LICENSE",
+      "license_sha256": "08e7979abf9173c207753df084b5d94fa0cbe583a7cb6cbc20de5f973ee22aa0",
+      "relationship": "vendored derivative base with local modifications; see docs/provenance.md"
+    },
+    {
+      "name": "libSQL",
+      "version": "0.10.0",
+      "source_repository": "https://github.com/tursodatabase/libsql",
+      "source_commit": "0653c5788d77ef16a97c56ff3e9fdc11717a72d9",
+      "license": "MIT",
+      "license_file": "vendor/tokensave/vendor/libsql/LICENSE.md",
+      "license_sha256": "cecf589818a56c2da8a0a6cc82c8a215c9770988c033b6016c2b74bf79f38152",
+      "relationship": "inherited vendored dependency with local raw-connection FFI hook; root Cargo workspace applies the path patch"
+    },
+    {
+      "name": "tree-sitter-actionscript",
+      "source_repository": "https://github.com/jcs090218/tree-sitter-actionscript",
+      "source_commit": "12fc0c4c822c6edd924c13b328a93fe69454b299",
+      "license": "MIT",
+      "license_file": "vendor/tokensave/vendor/tree-sitter-actionscript/LICENSE",
+      "license_sha256": "090444ac497bb84079e3a01df1db48514d1895d665c8da2e590add52925b4b50",
+      "relationship": "inherited vendored grammar; not compiled by this product (lite feature only)"
+    },
+    {
+      "name": "tree-sitter-gdscript",
+      "source_repository": "https://github.com/PrestonKnopp/tree-sitter-gdscript",
+      "source_commit": "495cf07da02e5381f8147645c080bc56a13d8655",
+      "license": "MIT",
+      "license_file": "vendor/tokensave/vendor/tree-sitter-gdscript/LICENSE",
+      "license_sha256": "d724405ce238a22c0d35769c5a36b386ad5958192efe8bbb304fb2896254575f",
+      "relationship": "inherited vendored grammar; not compiled by this product (lite feature only)"
+    },
+    {
+      "name": "model2vec-rs",
+      "version": "0.3.0",
+      "source_repository": "https://github.com/MinishLab/model2vec-rs",
+      "license": "MIT",
+      "relationship": "direct crates.io dependency of retrieval-core (optional Potion static embedding loaded in process); not vendored"
+    },
+    {
+      "name": "half",
+      "version": "2.7.1",
+      "source_repository": "https://github.com/VoidStarKat/half-rs",
+      "license": "MIT OR Apache-2.0",
+      "relationship": "direct crates.io dependency of retrieval-core (f16 vector storage); not vendored"
+    },
+    {
+      "name": "bincode",
+      "version": "1.3",
+      "source_repository": "https://github.com/bincode-org/bincode",
+      "license": "MIT",
+      "relationship": "direct crates.io workspace dependency (binary part encoding); not vendored"
+    },
+    {
+      "name": "flate2",
+      "version": "1.1",
+      "source_repository": "https://github.com/rust-lang/flate2-rs",
+      "license": "MIT OR Apache-2.0",
+      "relationship": "direct crates.io workspace dependency (zlib-rs compression for file parts); not vendored"
+    },
+    {
+      "name": "rayon",
+      "version": "1",
+      "source_repository": "https://github.com/rayon-rs/rayon",
+      "license": "MIT OR Apache-2.0",
+      "relationship": "direct crates.io workspace dependency (parallel discovery and extraction); not vendored"
+    },
+    {
+      "name": "ureq",
+      "version": "3.3.0",
+      "source_repository": "https://github.com/algesten/ureq",
+      "license": "MIT OR Apache-2.0",
+      "relationship": "optional direct crates.io dependency of retrieval-core behind feature eval-embedding-endpoint (eval-only loopback client); not vendored"
+    }
+  ],
+  "remaining_work": [
+    "Keep MPL-2.0 (option-ext) notice and source availability with any binary release, and CDLA-Permissive-2.0 (webpki-roots) notice if built with optional feature eval-embedding-endpoint.",
+    "Attach release artifact notices and checksums once packaging exists."
+  ]
+}

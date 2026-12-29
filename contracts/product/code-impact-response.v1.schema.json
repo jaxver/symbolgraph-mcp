@@ -1,0 +1,44 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://symbolgraph-mcp.local/schemas/product/code-impact-response/v1",
+  "title": "Harness code_impact response",
+  "type": "object",
+  "additionalProperties": false,
+  "oneOf": [
+    {"required": ["schema_version", "query_id", "index", "analysis_scope", "baseline", "results", "result_count", "omitted_count", "truncated", "truncation_reason", "timing", "warnings", "unsupported_semantics"]},
+    {"required": ["schema_version", "error"]}
+  ],
+  "properties": {
+    "schema_version": {"const": 1},
+    "query_id": {"$ref": "./query-response.v1.schema.json#/$defs/id"},
+    "index": {"$ref": "./query-response.v1.schema.json#/$defs/index_identity"},
+    "analysis_scope": {"const": "current_snapshot_direct_callers"},
+    "baseline": {"type": "null"},
+    "results": {"type": "array", "maxItems": 128, "items": {"$ref": "#/$defs/impact_result"}},
+    "result_count": {"type": "integer", "minimum": 0},
+    "omitted_count": {"type": "integer", "minimum": 0},
+    "truncated": {"type": "boolean"},
+    "truncation_reason": {"type": ["string", "null"], "enum": [null, "result_limit", "response_bytes", "context_budget", "upstream_relationships", "timeout", "cancellation"]},
+    "timing": {"$ref": "./query-response.v1.schema.json#/$defs/timing"},
+    "warnings": {"type": "array", "items": {"type": "string"}},
+    "unsupported_semantics": {"type": "array", "items": {"type": "string"}},
+    "error": {"$ref": "./query-response.v1.schema.json#/$defs/error"}
+  },
+  "$defs": {
+    "impact_result": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["affected", "cause", "impact_kind", "classification", "test_classification", "depth", "explanation", "hops"],
+      "properties": {
+        "affected": {"$ref": "./code-relationships-response.v1.schema.json#/$defs/symbol"},
+        "cause": {"$ref": "./code-relationships-response.v1.schema.json#/$defs/symbol"},
+        "impact_kind": {"enum": ["direct_caller", "candidate_test", "transitive_caller"]},
+        "classification": {"enum": ["certain", "likely", "bounded", "unknown"]},
+        "test_classification": {"type": ["string", "null"], "enum": [null, "certain", "likely", "unknown"]},
+        "depth": {"type": "integer", "minimum": 1, "maximum": 2},
+        "explanation": {"type": "string", "minLength": 1},
+        "hops": {"type": "array", "minItems": 1, "maxItems": 2, "items": {"$ref": "./code-relationships-response.v1.schema.json#/$defs/relationship"}}
+      }
+    }
+  }
+}

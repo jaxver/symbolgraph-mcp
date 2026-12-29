@@ -1,0 +1,45 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://symbolgraph-mcp.local/schemas/product/retrieval-profile/v1",
+  "title": "Harness retrieval profile",
+  "description": "Selects ranking and retrieval features per run without rebuilding. Absent profile means the built-in `default` profile: the `baseline` profile (byte-identical to the promoted build) plus the features adopted by ADR 0016 (possible-dispatch impact). `--profile` with `baseline.json` or `no-dispatch.json` selects the pre-adoption behavior.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema_version", "id", "ranking", "semantic", "identifier_cue_tier", "containment_dedup", "dispatch_impact"],
+  "properties": {
+    "schema_version": { "const": 1 },
+    "id": { "type": "string", "pattern": "^[a-z0-9][a-z0-9._-]{0,63}$" },
+    "description": { "type": "string" },
+    "ranking": { "enum": ["legacy", "rrf"] },
+    "rrf_k": { "type": "integer", "minimum": 1, "default": 60 },
+    "semantic": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["source"],
+      "properties": {
+        "source": { "enum": ["off", "potion", "endpoint"] },
+        "model_dir": { "type": "string", "minLength": 1 },
+        "endpoint_url": { "type": "string", "pattern": "^http://(127\\.0\\.0\\.1|localhost|\\[::1\\]):[0-9]{1,5}/" },
+        "model_id": { "type": "string" },
+        "revision": { "type": "string" },
+        "quota": { "type": "integer", "minimum": 0, "maximum": 10, "default": 4 },
+        "reserve": { "type": "integer", "minimum": 0, "maximum": 10, "default": 0 }
+      },
+      "allOf": [
+        { "if": { "properties": { "source": { "const": "potion" } } }, "then": { "required": ["model_dir"] } },
+        { "if": { "properties": { "source": { "const": "endpoint" } } }, "then": { "required": ["endpoint_url", "model_id", "revision"] } }
+      ]
+    },
+    "identifier_cue_tier": { "type": "boolean" },
+    "containment_dedup": { "type": "boolean" },
+    "dispatch_impact": { "type": "boolean", "description": "US7: code_impact v2 with compiler-confirmed possible-dispatch callers (C# only)." },
+    "production_callers_first": { "type": "boolean", "default": false, "description": "code_relationships callers: non-test callers before test callers, so a result limit cuts test callers first. On in the built-in default profile." },
+    "ranked_name_substrings": { "type": "boolean", "default": false, "description": "Single-word code_find: read name-substring matches best-first (exact-case word-boundary prefix, prefix, substring) instead of table order; a PascalCase query also puts exact-case word-boundary prefix definitions first. On in the built-in default profile." },
+    "compiler_call_fidelity": { "type": "boolean", "default": false, "description": "C# compiler queries: compile with the SDK implicit usings a project enables, accept a single overload candidate as a likely call, attribute calls in lambdas and local functions to the enclosing member, and drop name-matched syntax call edges at sites the compiler bound to a different method. On in the built-in default profile." },
+    "same_class_demotion": { "type": "boolean", "default": true, "description": "FR-016: members of a type definition's class sort below the definition itself. Promoted before the profile mechanism, so on in the built-in baseline and default profiles; false ablates it." },
+    "name_family": { "type": "boolean", "default": true, "description": "Snake_case exact lookups co-surface same-module family siblings into free window slots only. Promoted before the profile mechanism, so on in the built-in baseline and default profiles; false ablates it." },
+    "namespace_ties": { "type": "boolean", "default": true, "description": "Broad text_contains runs round-robin equal-score candidates by namespace. Promoted before the profile mechanism, so on in the built-in baseline and default profiles; false ablates it." },
+    "smart_context": { "type": "boolean", "default": false, "description": "Query-aware identifier/file parsing, unified graph candidate pool, sub-token lexical scoring, precision tail pruning, and adaptive query-centered snippets. On in the built-in default profile." },
+    "smart_context_v2": { "type": "boolean", "default": false, "description": "Tier 2 code_context upgrades: generated-file demotion, multi-endpoint flow path tracing, intra-file 1-hop graph glue, Read-equivalent contiguous cluster merging, and query-time dynamic-dispatch boundary detection. On in the built-in default profile." }
+  }
+}

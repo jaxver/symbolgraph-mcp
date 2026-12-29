@@ -1,0 +1,71 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://symbolgraph-mcp.local/schemas/product/code-find-request/v1",
+  "title": "Harness code_find request",
+  "description": "Versioned bounded Stage 1 request for symbol lookup. The CLI maps --repo to repository; filters and timeouts remain unsupported until implemented.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "query"
+  ],
+  "properties": {
+    "schema_version": {
+      "description": "Request schema version; defaults to 1.",
+      "type": ["integer", "string"],
+      "enum": [1, "1"]
+    },
+    "repository": {
+      "description": "A local checkout path for the Stage 1 CLI, or a stable repository identity resolved by a future MCP adapter.",
+      "oneOf": [
+        {
+          "type": "string",
+          "minLength": 1
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "id"
+          ],
+          "properties": {
+            "id": {
+              "$ref": "./query-response.v1.schema.json#/$defs/id"
+            },
+            "generation": {
+              "$ref": "./query-response.v1.schema.json#/$defs/id"
+            }
+          }
+        }
+      ]
+    },
+    "repo": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Stage 1 CLI spelling for repository; adapters normalize it to repository."
+    },
+    "query": {
+      "description": "Symbol name or concept keyword to match against defined symbols. A keyword may match several qualified symbols across modules; every bounded match is returned with module, span, and resolution kind, so disambiguate from the returned candidates rather than assuming a unique winner.",
+      "type": "string",
+      "minLength": 1
+    },
+    "limit": {
+      "description": "Maximum number of results for this call. Optional; defaults to 15.",
+      "type": "integer",
+      "minimum": 1,
+      "default": 15
+    },
+    "max_bytes": {
+      "description": "Response byte ceiling for this call. Optional; defaults to 16384.",
+      "type": "integer",
+      "minimum": 1,
+      "default": 16384
+    },
+    "timeout_ms": {
+      "description": "Per-call deadline in milliseconds (1-120000). Optional; defaults to 30000.",
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 120000,
+      "default": 30000
+    }
+  }
+}
